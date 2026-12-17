@@ -1,0 +1,13 @@
+{
+  "name": "pstack",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "pstack": "./src/pstack.ts"
+  },
+  "dependencies": {
+    "yaml": "2.9.0",
+    "zod": "4.1.8"
+  }
+}

@@ -1,0 +1,287 @@
+import { afterEach, beforeEach, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+
+const ADAPTER = resolve(import.meta.dir, "adapter.ts")
+
+const CONFIG = `export default {
+  gate: {
+    command: () => ["sh", "lanes/gate.sh"],
+    shards: 1,
+    tests: (path) => path.startsWith("tests/"),
+    times: "pstack/times.json",
+    covers: (test, path) => path.startsWith(test.replace(/^tests\\/(.+)\\.test\\.ts$/u, "$1/")),
+  },
+  affected: { list: () => ["true"], run: () => ["true"] },
+  lanes: [{ name: "web", command: ["sh", "lanes/web.sh"], paths: /^web\\//u }],
+  checks: [{ commands: ["true"] }],
+  docs: { paths: /\\.md$/u, except: /^lanes\\//u, checked: () => ["false"] },
+  small: { aside: /^tests\\//u, areas: /^lanes\\/[^/]+\\//u },
+  risks: [],
+  leakCheck: ({ revisions }) => ["true", ...revisions],
+  knownFailures: "FAILURES.md",
+  card: { runner: "local", checks: [], rules: "", guides: "" },
+  runners: {},
+}
+`
+
+const GATE = `"$BUN" test --reporter=junit --reporter-outfile="$OUT/gate.junit.xml" ./tests && exit 0
+"$BUN" test --reporter=junit --reporter-outfile="$OUT/gate.rerun.junit.xml" ./tests
+`
+
+const WEB = `"$BUN" test --reporter=junit --reporter-outfile="$OUT/web.junit.xml" ./web
+`
+
+const scenario = (name: string, body: string) => `import { expect, test } from "bun:test"
+import { existsSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+
+const lanes = process.env.LANES ?? ""
+test(${JSON.stringify(name)}, () => {
+${body}
+})
+`
+
+const FLAKY = scenario(
+  "the page renders",
+  `  const once = existsSync(join(lanes, "flaky")) && !existsSync(join(lanes, "flaked"))
+  if (once) writeFileSync(join(lanes, "flaked"), "")
+  expect(once).toBe(false)`,
+)
+
+const RED = scenario("b adds", `  expect(existsSync(join(lanes, "red"))).toBe(false)`)
+
+let scratch: string
+let root: string
+let origin: string
+let state: string
+let lanes: string
+let env: Record<string, string>
+
+beforeEach(() => {
+  scratch = realpathSync(mkdtempSync(join(tmpdir(), "land ")))
+  root = join(scratch, "the core")
+  origin = join(scratch, "the origin.git")
+  state = join(scratch, "runner")
+  lanes = join(scratch, "lanes")
+  const gitConfig = join(scratch, "gitconfig")
+  writeFileSync(gitConfig, "[user]\n  name = test\n  email = test@localhost\n")
+  const inherited = Object.entries(process.env).filter(
+    (entry): entry is [string, string] =>
+      entry[1] !== undefined &&
+      !entry[0].startsWith("GIT_") &&
+      !["CLAUDECODE", "AI_AGENT"].includes(entry[0]),
+  )
+  for (const dir of [state, lanes, join(scratch, "home"), root]) mkdirSync(dir, { recursive: true })
+  env = {
+    ...Object.fromEntries(inherited),
+    HOME: join(scratch, "home"),
+    GIT_CONFIG_GLOBAL: gitConfig,
+    GIT_CONFIG_NOSYSTEM: "1",
+    ADAPTER_STATE: state,
+    RUNNER_STATE: state,
+    LANES: lanes,
+    BUN: process.execPath,
+  }
+  git(["init", "--quiet", "--bare", "--initial-branch=main", origin], scratch)
+  git(["init", "--quiet", "--initial-branch=main"])
+  commit(
+    {
+      "service.md": "# A service\n",
+      "pstack.config.ts": CONFIG,
+      "lanes/gate.sh": GATE,
+      "lanes/web.sh": WEB,
+      "tests/web.test.ts": FLAKY,
+      "tests/b.test.ts": RED,
+      "web/page.ts": "export const page = 1\n",
+      "web/page.test.ts": scenario("the page", "  expect(1).toBe(1)"),
+      "b/add.ts": "export const add = 1\n",
+    },
+    "start the service",
+  )
+  git(["remote", "add", "origin", origin])
+  git(["push", "--quiet", "origin", "main"])
+})
+
+afterEach(() => rmSync(scratch, { recursive: true, force: true }))
+
+function git(args: readonly string[], cwd = root): string {
+  const result = spawnSync("git", args, { cwd, env, encoding: "utf8" })
+  if (result.status !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr}`)
+  return result.stdout.trim()
+}
+
+function write(files: Readonly<Record<string, string>>, cwd = root): void {
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(cwd, path)), { recursive: true })
+    writeFileSync(join(cwd, path), text)
+  }
+}
+
+function commit(files: Readonly<Record<string, string>>, message: string, cwd = root): string {
+  write(files, cwd)
+  git(["add", "-A"], cwd)
+  git(["commit", "--quiet", "-m", message], cwd)
+  return git(["rev-parse", "HEAD"], cwd)
+}
+
+function card(id: string, files: Readonly<Record<string, string>>): string {
+  const exists = spawnSync("git", ["rev-parse", "--verify", "--quiet", `card/${id}`], {
+    cwd: root,
+    env,
+  })
+  git(["checkout", "--quiet", ...(exists.status === 0 ? [] : ["-b"]), `card/${id}`])
+  const tip = commit(files, `feat: the work of ${id}\n\nCard: ${id}`)
+  git(["checkout", "--quiet", "main"])
+  git(["notes", "--ref=refs/notes/review", "add", "-f", "-m", "PASS 2026-12-16 a reviewer", tip])
+  return tip
+}
+
+function mainMoves(files: Readonly<Record<string, string>>): string {
+  const moved = commit(files, "docs: main moves")
+  git(["push", "--quiet", "origin", "main"])
+  return moved
+}
+
+interface Ran {
+  readonly status: number | null
+  readonly stdout: string
+  readonly output: string
+  readonly jobs: readonly string[]
+}
+
+function land(...args: readonly string[]): Ran {
+  rmSync(join(state, "calls"), { force: true })
+  const result = spawnSync(process.execPath, [ADAPTER, "land", ...args], {
+    cwd: root,
+    env,
+    encoding: "utf8",
+  })
+  return {
+    status: result.status,
+    stdout: result.stdout,
+    output: `${result.stdout}${result.stderr}`,
+    jobs: lines(join(state, "calls")).flatMap((call) => /^job (\S+)/u.exec(call)?.[1] ?? []),
+  }
+}
+
+const lines = (file: string): readonly string[] =>
+  existsSync(file)
+    ? readFileSync(file, "utf8")
+        .trim()
+        .split("\n")
+        .filter((line) => line.length > 0)
+    : []
+
+const records = (name: string): readonly Record<string, unknown>[] =>
+  lines(join(root, ".git", "pstack", name)).map((line) => JSON.parse(line))
+
+const lastLine = (ran: Ran): string => ran.stdout.trimEnd().split("\n").at(-1) ?? ""
+
+const remoteMain = () => git(["rev-parse", "main"], origin)
+
+const parents = (commit: string): readonly string[] =>
+  git(["rev-list", "--parents", "-n", "1", commit]).split(" ").slice(1)
+
+const lanesAt = (commit: string) =>
+  records("gates.jsonl")
+    .filter((line) => line.commit === commit)
+    .map(({ lane, passed }) => ({ lane, passed }))
+    .sort((one, other) => String(one.lane).localeCompare(String(other.lane)))
+
+test("a batch of two reviewed cards lands from main as one merge of each; its red gate names the card its failing test covers and none a flake covers, a lane that passed at its paths is not run again, and a test that fails and then passes its rerun is a flake line", () => {
+  const before = remoteMain()
+  const a = card("a", { "web/page.ts": "export const page = 2\n" })
+  const b = card("b", { "b/add.ts": "export const add = 2\n" })
+  write({ red: "", flaky: "" }, lanes)
+
+  const red = land("--batch", "a", "b")
+  expect(red.status, red.output).toBe(1)
+  expect(lastLine(red)).toMatch(
+    /^== \S+ STOPPED integration\/land-\S+ gate failures 1, first: b adds, cards: b$/u,
+  )
+  expect(red.jobs.map((job) => job.replace(/-\w{10}$/u, "")).sort()).toEqual([
+    "land-checks",
+    "land-gate",
+    "land-web",
+  ])
+  expect(remoteMain()).toBe(before)
+  const integrated = git(["for-each-ref", "--format=%(objectname)", "refs/heads/integration/"])
+  expect(lanesAt(integrated)).toEqual([
+    { lane: "gate", passed: false },
+    { lane: "web", passed: true },
+  ])
+
+  rmSync(join(lanes, "red"))
+  rmSync(join(lanes, "flaked"))
+  const landed = land("--batch", "a", "b")
+  expect(landed.status, landed.output).toBe(0)
+  const tip = remoteMain()
+  expect(lastLine(landed)).toMatch(
+    new RegExp(`^== \\S+ LANDED integration/land-\\S+ main=${tip}$`, "u"),
+  )
+  expect(landed.jobs.map((job) => job.replace(/-\w{10}$/u, "")).sort()).toEqual([
+    "land-checks",
+    "land-gate",
+  ])
+  const [merged = "", second = ""] = parents(tip)
+  expect(second).toBe(b)
+  expect(parents(merged)).toEqual([before, a])
+  expect(lanesAt(tip)).toEqual([
+    { lane: "gate", passed: true },
+    { lane: "web", passed: true },
+  ])
+  expect(
+    records("flakes.jsonl").map(({ commit, lane, file, test }) => ({ commit, lane, file, test })),
+  ).toEqual(
+    [integrated, tip].map((commit) => ({
+      commit,
+      lane: "gate",
+      file: "tests/web.test.ts",
+      test: "the page renders",
+    })),
+  )
+  expect(
+    Object.keys(
+      JSON.parse(readFileSync(join(root, ".git", "pstack", "times.json"), "utf8")),
+    ).sort(),
+  ).toEqual(["tests/b.test.ts", "tests/web.test.ts"])
+  expect(lines(join(state, "landed"))).toEqual([tip])
+}, 120_000)
+
+test("a batch leaves out a card whose merge into main conflicts, naming it, and lands the rest", () => {
+  const a = card("a", { "docs/a.md": "# A\n" })
+  card("b", { "service.md": "# A service, b's\n" })
+  const moved = mainMoves({ "service.md": "# A service, main's\n" })
+
+  const ran = land("--batch", "a", "b")
+  expect(ran.status, ran.output).toBe(0)
+  const landed = remoteMain()
+  expect(parents(landed)).toEqual([moved, a])
+  expect(git(["for-each-ref", "--format=%(objectname)", "refs/heads/integration/"])).toBe(landed)
+  expect(ran.stdout.split("\n").some((line) => line.includes("card/b left the batch"))).toBe(true)
+}, 60_000)
+
+test("a tip main has moved past is merged with main, not refused, and one whose merge conflicts stops the landing", () => {
+  const a = card("a", { "docs/a.md": "# A\n" })
+  card("b", { "service.md": "# A service, b's\n" })
+  const moved = mainMoves({ "service.md": "# A service, main's\n" })
+
+  const conflicting = land("card/b")
+  expect(conflicting.status, conflicting.output).toBe(1)
+  expect(remoteMain()).toBe(moved)
+
+  const ran = land("card/a")
+  expect(ran.status, ran.output).toBe(0)
+  expect(parents(remoteMain())).toEqual([moved, a])
+}, 60_000)

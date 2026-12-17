@@ -1,0 +1,6 @@
+{
+  "name": "pstack",
+  "description": "A card ledger and the four roles that work it, lead, shape, build and review, with a merge lock and a landing; cards build on this machine or on boat VMs.",
+  "license": "MIT",
+  "keywords": ["ledger", "cards", "code review", "merge", "agents"]
+}

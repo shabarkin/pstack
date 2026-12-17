@@ -1,0 +1,96 @@
+import { fail, git, run, say } from "./step"
+
+export interface Integration {
+  readonly branch: string
+  readonly tip: string
+  readonly merged: readonly string[]
+}
+
+const branchName = (now: Date): string =>
+  `integration/land-${now
+    .toISOString()
+    .replace(/[-:]/gu, "")
+    .replace(/\.\d+Z$/u, "Z")}`
+
+export interface Side {
+  readonly name: string
+  readonly commit: string
+}
+
+export interface Merged {
+  readonly tip: string
+  readonly merged: readonly string[]
+  readonly conflicts: readonly { readonly name: string; readonly files: string }[]
+}
+
+async function mergeEach(
+  root: string,
+  from: string,
+  sides: readonly Side[],
+  into: string,
+): Promise<Merged> {
+  let tip = from
+  const merged: string[] = []
+  const conflicts: { readonly name: string; readonly files: string }[] = []
+  for (const { name, commit } of sides) {
+    const tree = await run(
+      `merge ${name}`,
+      ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", tip, commit],
+      { cwd: root, quiet: true },
+    )
+    if (tree.code === 1) {
+      conflicts.push({ name, files: tree.stdout.trim().split("\n").slice(1).join(" ") })
+      continue
+    }
+    if (tree.code !== 0)
+      fail(`git merge-tree of ${name} exited ${tree.code}: ${tree.stderr.trim()}`)
+    const [written = ""] = tree.stdout.trim().split("\n")
+    tip = await git(root, [
+      "commit-tree",
+      written,
+      "-p",
+      tip,
+      "-p",
+      commit,
+      "-m",
+      `Merge branch '${name}' into ${into}`,
+    ])
+    merged.push(name)
+  }
+  return { tip, merged, conflicts }
+}
+
+export async function integrate(
+  root: string,
+  main: string,
+  refs: readonly string[],
+): Promise<Integration> {
+  const branch = branchName(new Date())
+  const sides: Side[] = []
+  for (const ref of refs) {
+    sides.push({ name: ref, commit: await git(root, ["rev-parse", "--verify", `${ref}^{commit}`]) })
+  }
+  const { tip, merged, conflicts } = await mergeEach(root, main, sides, branch)
+  for (const { name, files } of conflicts) {
+    say(`${name} left the batch: its merge into ${branch} conflicts in ${files}`)
+  }
+  if (merged.length === 0) fail(`nothing to land: the merge of ${refs.join(" ")} conflicts`)
+  await git(root, ["update-ref", `refs/heads/${branch}`, tip, ""])
+  say(`${branch} at ${tip.slice(0, 10)}: main and ${merged.join(" ")}`)
+  return { branch, tip, merged }
+}
+
+export async function coveredBy(
+  root: string,
+  main: string,
+  refs: readonly string[],
+  files: readonly string[],
+  covers: (test: string, path: string) => boolean,
+): Promise<readonly string[]> {
+  const covered: string[] = []
+  for (const ref of refs) {
+    const changed = (await git(root, ["diff", "--name-only", `${main}...${ref}`])).split("\n")
+    if (changed.some((path) => files.some((test) => covers(test, path)))) covered.push(ref)
+  }
+  return covered
+}
