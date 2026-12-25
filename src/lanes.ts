@@ -4,6 +4,7 @@ import { basename, join } from "node:path"
 import type { Config } from "./config"
 import { CHECKS } from "./failures"
 import { GATE, type LaneResult, passedLanes, standIn } from "./main-gate"
+import { type Repair, repairOf } from "./repairs"
 import { leadDir } from "./repo"
 import { git, run, say, step, stop } from "./step"
 import { readTimes, slowestPart, timesFile } from "./times"
@@ -49,6 +50,7 @@ interface Lanes {
   readonly before: readonly Job[]
   readonly after: readonly Job[]
   readonly stoodIn: readonly LaneResult[]
+  readonly repair?: Repair
 }
 
 function fastShards(
@@ -162,7 +164,16 @@ export async function lanes(
     return line === undefined ? [] : [standIn(line)]
   })
   if (held.length > 0) say(`passed already, so not run again: ${held.join(", ")}`)
-  const shards = route.shards ?? (!gates ? 1 : await splitBy(config, root, tip))
+  const { only } = config.gate
+  const repair =
+    gates && !route.fast && only !== undefined ? await repairOf(config, root, tip) : undefined
+  if (repair !== undefined) {
+    say(
+      `a repair of ${repair.commit.slice(0, 10)} in test files alone: ${repair.files.length} run, ${repair.stand.length} that passed there stand in`,
+    )
+  }
+  const shards =
+    repair !== undefined || !gates ? 1 : (route.shards ?? (await splitBy(config, root, tip)))
   const ten = tip.slice(0, 10)
   const jobs = (
     lane: string,
@@ -192,7 +203,10 @@ export async function lanes(
     GATE,
     GATE,
     gates ? shards : 0,
-    (shard, times) => config.gate.command({ main, tip, affected: tests, own, shard, times }),
+    (shard, times) =>
+      repair !== undefined && only !== undefined
+        ? only({ main, tip, files: repair.files, own })
+        : config.gate.command({ main, tip, affected: tests, own, shard, times }),
     results,
   )
   const checks = gates || checkedOnly
@@ -202,7 +216,10 @@ export async function lanes(
   )
   const passedLines = stoodIn.map((lane) => ({ lane, passed: true }))
   if (!route.fast) {
-    return { checks: checked, before: [...gated, ...laned], after: [], stoodIn: passedLines }
+    return {
+      ...{ checks: checked, before: [...gated, ...laned], after: [], stoodIn: passedLines },
+      ...(repair === undefined ? {} : { repair }),
+    }
   }
   const times = readTimes(await timesFile(root, config.gate.times))
   const count = route.shards ?? fastShards(tests, times, config.gate.shards)

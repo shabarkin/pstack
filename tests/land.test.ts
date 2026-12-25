@@ -12,7 +12,9 @@ import {
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 
+import { loadConfig } from "../src/config"
 import { integrate } from "../src/integrate"
+import { recordRedGate, repairOf } from "../src/repairs"
 
 const ADAPTER = resolve(import.meta.dir, "adapter.ts")
 
@@ -330,6 +332,144 @@ test("the gate is told the affected tests, and apart from them the test files th
     "tests/web.test.ts",
   ])
 }, 60_000)
+
+const REPAIRS = CONFIG.replace(
+  'command: () => ["sh", "lanes/gate.sh"]',
+  `command: () => ["sh", "lanes/gate.sh", "./tests"],
+    only: ({ files }) => ["sh", "lanes/gate.sh", ...files]`,
+)
+
+const TOLD = `printf '%s\\n' "$@" > "$LANES/told"\n${GATE.replaceAll("./tests", '"$@"')}`
+
+const adds = (sum: number) =>
+  scenario("b adds", `  expect(1 + 1).toBe(${sum})`)
+
+const COUNTS = scenario("c counts", "  expect(1).toBe(1)")
+
+const told = () => lines(join(lanes, "told"))
+
+function redThen(
+  repair: Readonly<Record<string, string>>,
+  between: () => void = () => {},
+  config = REPAIRS,
+): Ran {
+  mainMoves({ "pstack.config.ts": config, "lanes/gate.sh": TOLD })
+  card("a", { "web/page.ts": "export const page = 2\n", "tests/b.test.ts": adds(3) })
+  const red = land("--batch", "a")
+  expect(red.status, red.output).toBe(1)
+  expect(told()).toEqual(["./tests"])
+  between()
+  card("a", { "tests/b.test.ts": adds(2), ...repair })
+  return land("--batch", "a")
+}
+
+test("a landing that repairs a red gate in test files alone runs the failed file and the edited one, and the rest that passed stand in, though main's docs moved; the gate then holds at its tree", () => {
+  mainMoves({ "tests/c.test.ts": COUNTS })
+  const landed = redThen({ "tests/web.test.ts": `${FLAKY}\n` }, () =>
+    mainMoves({ "service.md": "# The service\n" }),
+  )
+  expect(landed.status, landed.output).toBe(0)
+  expect(told()).toEqual(["tests/b.test.ts", "tests/web.test.ts"])
+  expect(lanesAt(remoteMain())).toEqual([
+    { lane: "gate", passed: true },
+    { lane: "web", passed: true },
+  ])
+}, 120_000)
+
+test("a repair that changes one line outside the tests runs the whole gate", () => {
+  const landed = redThen({ "b/add.ts": "export const add = 2\n" })
+  expect(landed.status, landed.output).toBe(0)
+  expect(told()).toEqual(["./tests"])
+}, 120_000)
+
+test("a repair runs again a file that flaked in the red gate", () => {
+  mainMoves({ "tests/c.test.ts": COUNTS })
+  write({ flaky: "" }, lanes)
+  const landed = redThen({})
+  expect(landed.status, landed.output).toBe(0)
+  expect(told()).toEqual(["tests/b.test.ts", "tests/web.test.ts"])
+}, 120_000)
+
+test("a second repair stands on what the first one ran and on what stood in for it", () => {
+  const c = scenario("c adds", `  expect(existsSync(join(lanes, "c red"))).toBe(false)`)
+  mainMoves({ "tests/c.test.ts": c })
+  write({ "c red": "" }, lanes)
+  const red = redThen({ "tests/b.test.ts": adds(4) }, () => rmSync(join(lanes, "c red")))
+  expect(red.status, red.output).toBe(1)
+  expect(told()).toEqual(["tests/b.test.ts", "tests/c.test.ts"])
+  card("a", { "tests/b.test.ts": adds(2) })
+  const landed = land("--batch", "a")
+  expect(landed.status, landed.output).toBe(0)
+  expect(told()).toEqual(["tests/b.test.ts"])
+}, 120_000)
+
+test("a gate that is red though each test it names passed leaves nothing to stand in", () => {
+  mainMoves({
+    "pstack.config.ts": REPAIRS,
+    "lanes/gate.sh": `printf '%s\\n' "$@" > "$LANES/told"
+"$BUN" test --reporter=junit --reporter-outfile="$OUT/gate.junit.xml" "$@"
+[ ! -e "$LANES/dies" ] || exit 9
+`,
+  })
+  write({ dies: "" }, lanes)
+  card("a", { "web/page.ts": "export const page = 2\n" })
+  expect(land("--batch", "a").status).toBe(9)
+  rmSync(join(lanes, "dies"))
+  card("a", { "tests/b.test.ts": adds(2) })
+  const landed = land("--batch", "a")
+  expect(landed.status, landed.output).toBe(0)
+  expect(told()).toEqual(["./tests"])
+}, 120_000)
+
+test("a red gate where a file broke outside its tests, which its JUnit does not say, leaves nothing to stand in", () => {
+  const broken = `import { describe, expect, test } from "bun:test"
+import { page } from "../web/page"
+test("a first test", () => expect(1).toBe(1))
+describe("the page", () => {
+  if (page === 2) throw new Error("no page 2")
+  test("is there", () => expect(page).toBe(1))
+})
+`
+  mainMoves({ "tests/f.test.ts": broken })
+  const red = redThen({})
+  expect(red.status, red.output).toBe(1)
+  expect(told()).toContain("./tests")
+}, 120_000)
+
+test("a red gate with a failed file that gate.tests does not match leaves nothing to stand in", () => {
+  mainMoves({
+    "tests/c.test.ts": COUNTS,
+    "tests/d.test.ts": scenario("d", `  expect(existsSync(join(lanes, "d red"))).toBe(false)`),
+  })
+  write({ "d red": "" }, lanes)
+  const narrow = REPAIRS.replace(
+    'path.startsWith("tests/")',
+    'path.startsWith("tests/") && path !== "tests/d.test.ts"',
+  )
+  const red = redThen({}, () => {}, narrow)
+  expect(red.status, red.output).toBe(1)
+  expect(told()).toEqual(["./tests"])
+}, 120_000)
+
+test("a file that failed in one job of a red gate and passed in another is not proven, and a later red gate that proves nothing ends what an earlier one proved", async () => {
+  mainMoves({ "tests/c.test.ts": COUNTS, "pstack.config.ts": REPAIRS })
+  const junit = (verdict: string) =>
+    `<testsuites><testsuite name="tests/web.test.ts" file="tests/web.test.ts"><testcase name="${verdict}" file="tests/web.test.ts">${verdict === "red" ? "<failure/>" : ""}</testcase></testsuite><testsuite name="tests/c.test.ts" file="tests/c.test.ts"><testcase name="c" file="tests/c.test.ts"/></testsuite></testsuites>`
+  write({ "one/gate.junit.xml": junit("red"), "two/gate.junit.xml": junit("green") }, state)
+  const jobs = ["one", "two"].map((name, at) => ({
+    ...{ results: join(state, name), red: at === 0, log: "" },
+  }))
+  await recordRedGate(root, remoteMain(), () => true, [], jobs)
+  expect(JSON.parse(readFileSync(join(root, ".git", "pstack", "red-gates.json"), "utf8"))).toEqual([
+    { commit: remoteMain(), passed: ["tests/c.test.ts"] },
+  ])
+
+  const later = mainMoves({ "tests/b.test.ts": adds(2) })
+  expect((await repairOf(loadConfig(root), root, later))?.stand).toEqual(["tests/c.test.ts"])
+  const dead = { results: undefined, red: true, log: "" }
+  await recordRedGate(root, later, () => true, [], [dead])
+  expect(await repairOf(loadConfig(root), root, later)).toBeUndefined()
+})
 
 test("red checks start no other job and name every failed check", () => {
   const before = remoteMain()

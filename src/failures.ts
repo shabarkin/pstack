@@ -26,7 +26,7 @@ export interface Failure {
 const said = (lines: readonly string[]): readonly string[] =>
   lines.map((line) => line.trimEnd()).filter((line) => line.trim().length > 0)
 
-const textOf = ({ lane }: Done): string =>
+export const textOf = ({ lane }: Done): string =>
   lane.log !== undefined && existsSync(lane.log)
     ? readFileSync(lane.log, "utf8")
     : `${lane.stdout}${lane.stderr}`

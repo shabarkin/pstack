@@ -1,16 +1,19 @@
 const TESTS =
   'bun install --frozen-lockfile && exec bun test --reporter=junit --reporter-outfile="$PSTACK_OUT/gate.junit.xml"'
 
+const only = (files: readonly string[]) => ["sh", "-c", `${TESTS} "$@"`, "tests", ...files]
+
 export default {
   gate: {
-    command: () => ["sh", "-c", TESTS],
+    command: () => only([]),
+    only: ({ files }: { files: readonly string[] }) => only(files),
     shards: 1,
     tests: (path: string) => /^tests\/[^/]+\.test\.ts$/u.test(path),
     times: "pstack/times.json",
     covers: (test: string, path: string) =>
       test === path || path === test.replace(/^tests\/(.+)\.test\.ts$/u, "src/$1.ts"),
   },
-  affected: { list: () => ["true"], run: () => ["sh", "-c", TESTS] },
+  affected: { list: () => ["true"], run: () => only([]) },
   lanes: [],
   checks: [{ commands: ["bun install --frozen-lockfile", "bun run typecheck"] }],
   docs: { paths: /\.md$/u, except: /^(?:skills|templates)\//u, checked: () => ["false"] },
