@@ -303,6 +303,34 @@ test("a batch whose gate and web lane fail for different reasons runs both to th
   expect(existsSync(FAILURES())).toBe(false)
 }, 120_000)
 
+test("the gate is told the affected tests, and apart from them the test files the change adds or edits, none it deletes", () => {
+  const listed = ["tests/b.test.ts", "tests/new.test.ts", "tests/web.test.ts"]
+  mainMoves({
+    "tests/old.test.ts": RED,
+    "lanes/gate.sh": `printf '%s\\n' "$@" > "$LANES/told"\n${GATE}`,
+    "pstack.config.ts": CONFIG.replace(
+      'command: () => ["sh", "lanes/gate.sh"]',
+      'command: ({ affected, own }) => ["sh", "lanes/gate.sh", ...affected, "own:", ...own]',
+    ).replace('list: () => ["true"]', `list: () => ["printf", "%s\\\\n", ...${JSON.stringify(listed)}]`),
+  })
+  git(["checkout", "--quiet", "-b", "card/a"])
+  git(["rm", "--quiet", "tests/old.test.ts"])
+  card("a", {
+    "tests/web.test.ts": `${FLAKY}\n`,
+    "tests/new.test.ts": RED,
+    "web/page.ts": "export const page = 2\n",
+  })
+
+  const landed = land("--batch", "a")
+  expect(landed.status, landed.output).toBe(0)
+  expect(lines(join(lanes, "told"))).toEqual([
+    ...listed,
+    "own:",
+    "tests/new.test.ts",
+    "tests/web.test.ts",
+  ])
+}, 60_000)
+
 test("red checks start no other job and name every failed check", () => {
   const before = remoteMain()
   card("a", { "web/page.ts": "export const page = 2\n" })

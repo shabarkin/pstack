@@ -64,6 +64,18 @@ function fastShards(
   return (counts.find((count) => count.seconds <= FAST_BUDGET_SECONDS) ?? least).shards
 }
 
+async function ownTests(
+  config: Config,
+  root: string,
+  main: string,
+  tip: string,
+): Promise<readonly string[]> {
+  const kept = ["diff", "--name-only", "--no-renames", "--diff-filter=d", "-z", main, tip]
+  return (await git(root, kept))
+    .split("\0")
+    .filter((path) => path !== "" && config.gate.tests(path))
+}
+
 async function splitBy(config: Config, root: string, tip: string): Promise<number> {
   const { tests, shards: most } = config.gate
   const listed = await git(root, ["ls-tree", "-r", "--name-only", tip])
@@ -144,6 +156,7 @@ export async function lanes(
     )
     say(`${tests.length} affected e2e files`)
   }
+  const own = gates ? await ownTests(config, root, main, tip) : []
   const held = stoodIn.flatMap((lane) => {
     const line = passed.get(lane)
     return line === undefined ? [] : [standIn(line)]
@@ -179,7 +192,7 @@ export async function lanes(
     GATE,
     GATE,
     gates ? shards : 0,
-    (shard, times) => config.gate.command({ main, tip, affected: tests, shard, times }),
+    (shard, times) => config.gate.command({ main, tip, affected: tests, own, shard, times }),
     results,
   )
   const checks = gates || checkedOnly

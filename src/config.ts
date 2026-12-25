@@ -39,7 +39,14 @@ export type Boat = z.infer<typeof boatSchema>
 
 const configSchema = z.strictObject({
   gate: z.strictObject({
-    command: command({ main: commit, tip: commit, affected: words, shard, times: name.optional() }),
+    command: command({
+      main: commit,
+      tip: commit,
+      affected: words,
+      own: words,
+      shard,
+      times: name.optional(),
+    }),
     shards: z.int().positive(),
     tests: z.function({ input: [z.string()], output: z.boolean() }),
     times: name,
