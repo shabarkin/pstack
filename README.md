@@ -613,3 +613,8 @@ that prints `NAME=value` lines for it.
 ## Licence
 
 MIT, in `LICENSE`, with the notices of the two MIT projects that the skills `dev-lead` and `dev-review` adapt.
+
+## Developing pstack
+
+`bun install`, then `bun run typecheck` and `bun test`. The tests use no real VM, host or account: boat, Tailscale and
+the agents' command lines are stand-ins.
