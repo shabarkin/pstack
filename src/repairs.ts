@@ -9,6 +9,7 @@ import { git, run } from "./step"
 
 const RED_GATES = "red-gates.json"
 const KEPT = 10
+const UNHANDLED = /Unhandled error between tests/u
 
 const redGate = z.object({ commit: z.string(), passed: z.array(z.string()) })
 type RedGate = z.infer<typeof redGate>
@@ -29,30 +30,39 @@ function readRedGates(file: string): readonly RedGate[] {
   }
 }
 
-function passedFiles(folder: string, red: boolean): readonly string[] {
-  const read = readResults(folder)
-  if (typeof read !== "object") return []
-  const unproven = new Set(
-    [...read.last.filter(({ verdict }) => verdict === "failed"), ...flakes(read)].map(
-      ({ file }) => file,
-    ),
-  )
-  // why: a red job whose JUnit names no failure died or judged by a rule of its own, so none of its files is proven
-  if (red && unproven.size === 0) return []
-  return [...new Set(read.last.map(({ file }) => file))].filter((file) => !unproven.has(file))
+export interface GateJob {
+  readonly results: string | undefined
+  readonly red: boolean
+  readonly log: string
+}
+
+function provenFiles(
+  jobs: readonly GateJob[],
+  tests: (path: string) => boolean,
+): readonly string[] {
+  const passed: string[] = []
+  const unproven = new Set<string>()
+  for (const { results, red, log } of jobs) {
+    const read = results === undefined ? undefined : readResults(results)
+    if (typeof read !== "object") continue
+    const failed = read.last.filter(({ verdict }) => verdict === "failed")
+    for (const { file } of [...failed, ...flakes(read)]) unproven.add(file)
+    // why: Bun leaves an error outside any test out of its JUnit, so there a file that broke reads as passed
+    if (red && (failed.length === 0 || UNHANDLED.test(log))) continue
+    passed.push(...read.last.map(({ file }) => file))
+  }
+  if (![...unproven].every((file) => tests(file))) return []
+  return passed.filter((file) => !unproven.has(file))
 }
 
 export async function recordRedGate(
   root: string,
   commit: string,
+  tests: (path: string) => boolean,
   stood: readonly string[],
-  ran: readonly { readonly results: string | undefined; readonly red: boolean }[],
+  jobs: readonly GateJob[],
 ): Promise<void> {
-  const proven = ran.flatMap(({ results, red }) =>
-    results === undefined ? [] : passedFiles(results, red),
-  )
-  const passed = [...new Set([...stood, ...proven])].sort()
-  if (passed.length === 0) return
+  const passed = [...new Set([...stood, ...provenFiles(jobs, tests)])].sort()
   const lead = await leadDir(root)
   const file = join(lead, RED_GATES)
   const others = readRedGates(file).filter((each) => each.commit !== commit)
@@ -83,7 +93,7 @@ export async function repairOf(
     if (!changed.every(apart)) continue
     const stand = tests.filter((path) => passed.includes(path) && !changed.includes(path))
     const files = tests.filter((path) => !stand.includes(path))
-    if (files.length > 0 && stand.length > 0) return { commit, files, stand }
+    return files.length > 0 && stand.length > 0 ? { commit, files, stand } : undefined
   }
   return undefined
 }

@@ -40,6 +40,17 @@ full landing whose tip differs from one of them in test files and docs-only path
 key is optional, so a repository without it runs whole gates as before. pstack's own config sets it.
 
 - Scenarios in `tests/land.test.ts`: the repair, a product line, a flaked file, a second repair, a red gate that names no
-  failure. Each of the five rules was removed once and its scenario failed.
-- The whole suite: 168 pass, 1 skipped, 0 fail.
+  failure, and the review's three. Each rule was removed once and its scenario failed.
+- The whole suite after the review's fixes: 171 pass, 1 skipped, 0 fail.
 - Gap: a repair runs its files in one job, with no shards. A fast landing's later gate on `main` always runs whole.
+
+## Review
+
+2026-12-25, a fresh Opus session, at ec3c807, REVIEW-VERDICT: CHANGES
+
+- blocking: a file that breaks outside any test reads as passed in Bun's JUnit, so a red suite could land. Fixed: such a
+  job proves no file.
+- should: a failed file that `gate.tests` does not match was never run again. Fixed: such a gate proves no file.
+- should: a pass in one job hid a failure of the same file in another. Fixed: failures are taken over all jobs first.
+
+Each was reproduced as a failing scenario before its fix. The fixes had no second review.

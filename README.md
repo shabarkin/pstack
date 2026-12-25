@@ -595,7 +595,9 @@ should fail the gate only in a file of `own`: the change wrote that test, while 
 `gate.only` is optional: a command that runs the test files `files` names and no others, given `main`, `tip`, `files` and
 `own`. With it, a full landing that follows a red gate and changes nothing since but test files and docs-only paths runs
 the files that failed, flaked, never reported or changed, and those that passed stand in. So with `gate.only` set,
-`gate.tests` must match the files that run as tests and no helper they share. Without it, every repair runs the whole gate.
+`gate.tests` must match the files that run as tests and no helper they share, each shard must hold whole files, and a gate
+with a step beside its test files must run that step in `only` too. A red job that names no failed test, or whose log holds
+Bun's `Unhandled error between tests`, proves no file. Without `gate.only`, every repair runs the whole gate.
 
 Each landing job writes JUnit XML to its results folder, which pstack reads for its verdicts, flakes and times
 (`LEDGER.md`, How a change lands).

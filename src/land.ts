@@ -12,6 +12,7 @@ import {
   type Done,
   type Failure,
   failuresOf,
+  textOf,
   writeFailures,
 } from "./failures"
 import { recordFlakes } from "./flakes"
@@ -379,8 +380,10 @@ async function land(adapter: Adapter, given: Given, options: Options): Promise<s
   if (before.failed !== undefined) {
     const gate = before.ran.filter(({ name }) => name === GATE)
     if (gate.some(({ lane }) => lane.code !== 0)) {
-      const jobs = gate.map(({ results, lane }) => ({ results, red: lane.code !== 0 }))
-      await recordRedGate(root, tip, plan.repair?.stand ?? [], jobs)
+      const jobs = gate.map((done) => ({
+        ...{ results: done.results, red: done.lane.code !== 0, log: textOf(done) },
+      }))
+      await recordRedGate(root, tip, config.gate.tests, plan.repair?.stand ?? [], jobs)
     }
     const covering =
       "batch" in given && integration !== undefined

@@ -12,7 +12,9 @@ import {
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 
+import { loadConfig } from "../src/config"
 import { integrate } from "../src/integrate"
+import { recordRedGate, repairOf } from "../src/repairs"
 
 const ADAPTER = resolve(import.meta.dir, "adapter.ts")
 
@@ -349,8 +351,9 @@ const told = () => lines(join(lanes, "told"))
 function redThen(
   repair: Readonly<Record<string, string>>,
   between: () => void = () => {},
+  config = REPAIRS,
 ): Ran {
-  mainMoves({ "pstack.config.ts": REPAIRS, "lanes/gate.sh": TOLD })
+  mainMoves({ "pstack.config.ts": config, "lanes/gate.sh": TOLD })
   card("a", { "web/page.ts": "export const page = 2\n", "tests/b.test.ts": adds(3) })
   const red = land("--batch", "a")
   expect(red.status, red.output).toBe(1)
@@ -417,6 +420,56 @@ test("a gate that is red though each test it names passed leaves nothing to stan
   expect(landed.status, landed.output).toBe(0)
   expect(told()).toEqual(["./tests"])
 }, 120_000)
+
+test("a red gate where a file broke outside its tests, which its JUnit does not say, leaves nothing to stand in", () => {
+  const broken = `import { describe, expect, test } from "bun:test"
+import { page } from "../web/page"
+test("a first test", () => expect(1).toBe(1))
+describe("the page", () => {
+  if (page === 2) throw new Error("no page 2")
+  test("is there", () => expect(page).toBe(1))
+})
+`
+  mainMoves({ "tests/f.test.ts": broken })
+  const red = redThen({})
+  expect(red.status, red.output).toBe(1)
+  expect(told()).toContain("./tests")
+}, 120_000)
+
+test("a red gate with a failed file that gate.tests does not match leaves nothing to stand in", () => {
+  mainMoves({
+    "tests/c.test.ts": COUNTS,
+    "tests/d.test.ts": scenario("d", `  expect(existsSync(join(lanes, "d red"))).toBe(false)`),
+  })
+  write({ "d red": "" }, lanes)
+  const narrow = REPAIRS.replace(
+    'path.startsWith("tests/")',
+    'path.startsWith("tests/") && path !== "tests/d.test.ts"',
+  )
+  const red = redThen({}, () => {}, narrow)
+  expect(red.status, red.output).toBe(1)
+  expect(told()).toEqual(["./tests"])
+}, 120_000)
+
+test("a file that failed in one job of a red gate and passed in another is not proven, and a later red gate that proves nothing ends what an earlier one proved", async () => {
+  mainMoves({ "tests/c.test.ts": COUNTS, "pstack.config.ts": REPAIRS })
+  const junit = (verdict: string) =>
+    `<testsuites><testsuite name="tests/web.test.ts" file="tests/web.test.ts"><testcase name="${verdict}" file="tests/web.test.ts">${verdict === "red" ? "<failure/>" : ""}</testcase></testsuite><testsuite name="tests/c.test.ts" file="tests/c.test.ts"><testcase name="c" file="tests/c.test.ts"/></testsuite></testsuites>`
+  write({ "one/gate.junit.xml": junit("red"), "two/gate.junit.xml": junit("green") }, state)
+  const jobs = ["one", "two"].map((name, at) => ({
+    ...{ results: join(state, name), red: at === 0, log: "" },
+  }))
+  await recordRedGate(root, remoteMain(), () => true, [], jobs)
+  expect(JSON.parse(readFileSync(join(root, ".git", "pstack", "red-gates.json"), "utf8"))).toEqual([
+    { commit: remoteMain(), passed: ["tests/c.test.ts"] },
+  ])
+
+  const later = mainMoves({ "tests/b.test.ts": adds(2) })
+  expect((await repairOf(loadConfig(root), root, later))?.stand).toEqual(["tests/c.test.ts"])
+  const dead = { results: undefined, red: true, log: "" }
+  await recordRedGate(root, later, () => true, [], [dead])
+  expect(await repairOf(loadConfig(root), root, later)).toBeUndefined()
+})
 
 test("red checks start no other job and name every failed check", () => {
   const before = remoteMain()
