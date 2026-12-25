@@ -92,13 +92,13 @@ export async function coveredBy(
   root: string,
   main: string,
   refs: readonly string[],
-  files: readonly string[],
   covers: (test: string, path: string) => boolean,
-): Promise<readonly string[]> {
-  const covered: string[] = []
+): Promise<(test: string) => readonly string[]> {
+  const changed: { readonly ref: string; readonly paths: readonly string[] }[] = []
   for (const ref of refs) {
-    const changed = (await git(root, ["diff", "--name-only", `${main}...${ref}`])).split("\n")
-    if (changed.some((path) => files.some((test) => covers(test, path)))) covered.push(ref)
+    const paths = (await git(root, ["diff", "--name-only", `${main}...${ref}`])).split("\n")
+    changed.push({ ref, paths })
   }
-  return covered
+  return (test) =>
+    changed.filter(({ paths }) => paths.some((path) => covers(test, path))).map(({ ref }) => ref)
 }

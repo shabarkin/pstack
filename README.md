@@ -571,14 +571,14 @@ outside the working tree.
 
 `pstack.config.ts` default-exports one object, checked when pstack loads it: a missing or wrong key fails with its
 name, and with no file a command fails with `no pstack.config.ts at <root>; next: pstack init`. A command that takes a
-call's facts (a commit, a shard, the files to run first) is a function that returns the argument array.
+call's facts (a commit, a shard, the affected test files) is a function that returns the argument array.
 
 | Key | What it holds |
 |---|---|
 | `gate` | the full test command, its shard count, which files are tests, the times file, which changes a failing test covers |
 | `affected` | the commands that list and run the tests a change affects |
 | `lanes` | the suites a change to their paths starts: a name, a command, the paths |
-| `checks` | groups of shell lines every landing runs; a group with `paths` runs only when the change touches one |
+| `checks` | groups of shell lines every landing runs before its tests, which start only once all pass; a group with `paths` runs only when the change touches one |
 | `docs` | the docs-only paths, their exceptions, and the command that says when docs still need the checks |
 | `small` | the paths beside the code and the areas, which the small route's size reads |
 | `risks` | the paths no small route takes, each named |

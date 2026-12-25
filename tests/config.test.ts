@@ -5,9 +5,9 @@ import { join } from "node:path"
 
 import { loadConfig } from "../src/config"
 
-const GATE_COMMAND = `command: ({ main, tip, first, shard, times }) => [
+const GATE_COMMAND = `command: ({ main, tip, affected, shard, times }) => [
       "make", "gate", "BASE=" + main, "REV=" + tip,
-      ...first.map((file) => "FIRST=" + file),
+      ...affected.map((file) => "AFFECTED=" + file),
       ...(shard === undefined ? [] : ["SHARD=" + shard]),
       ...(times === undefined ? [] : ["TIMES=" + times]),
     ],`
@@ -74,12 +74,12 @@ test("a repository's pstack.config.ts loads, and its commands build each call's 
     config.gate.command({
       main: "m1",
       tip: "t1",
-      first: ["tests/a.test.sh"],
+      affected: ["tests/a.test.sh"],
       shard: "2/4",
       times: "in/times.json",
     }),
   ).toEqual([
-    ...["make", "gate", "BASE=m1", "REV=t1", "FIRST=tests/a.test.sh", "SHARD=2/4"],
+    ...["make", "gate", "BASE=m1", "REV=t1", "AFFECTED=tests/a.test.sh", "SHARD=2/4"],
     "TIMES=in/times.json",
   ])
   const listed = config.risks.find(({ name }) => name === "a listed path")?.paths
