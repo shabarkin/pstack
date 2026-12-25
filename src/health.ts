@@ -1,14 +1,15 @@
 import { existsSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 
-import type { Boat, Config } from "./config"
+import type { Config } from "./config"
 import { alive, type JobLine, lastLine, logOf, readJobs } from "./jobs"
+import { itemLine, items } from "./readiness"
 import { leadDir } from "./repo"
-import { Failed, say, step } from "./step"
+import { type Answer, codexItem, signInOf } from "./sign-in"
+import { say } from "./step"
 
 const QUIET_MS = 20 * 60_000
 const RECENT_MS = 24 * 60 * 60_000
-const HUB_TIMEOUT_MS = 5_000
 export const CARD_RESULTS: ReadonlySet<number> = new Set([0, 2, 75])
 const EXIT_LINE = /^== exit -?\d+$/mu
 
@@ -72,37 +73,7 @@ export function sayKnown(root: string, table: string, path: string | undefined):
   }
 }
 
-export async function hubUrl(hub: Boat["hub"]): Promise<string> {
-  const printed = await step("the hub's address", hub.url, { cwd: process.cwd(), quiet: true })
-  return printed.trim().replace(/\/+$/u, "")
-}
-
-export interface HubProbe {
-  readonly at: string
-  readonly status: number | null
-  readonly ms: number
-  readonly ok: boolean
-}
-
-export async function probeHub(hub: Boat["hub"], url: string): Promise<HubProbe> {
-  const { probe, answers } = hub
-  const at = new Date().toISOString()
-  const started = performance.now()
-  const status = await fetch(`${url}${probe}`, {
-    signal: AbortSignal.timeout(HUB_TIMEOUT_MS),
-    redirect: "manual",
-  }).then(
-    async (response) => {
-      await response.body?.cancel()
-      return response.status
-    },
-    () => null,
-  )
-  const ms = Math.round(performance.now() - started)
-  return { at, status, ms, ok: status === answers }
-}
-
-export const probeLine = (probe: HubProbe): string =>
+export const probeLine = (probe: Answer): string =>
   `${probe.status === null ? "no answer" : probe.status} in ${probe.ms} ms`
 
 function quietFor(start: JobLine, log: string, now: number): number {
@@ -117,24 +88,29 @@ function hasResult(end: JobLine, log: string): boolean {
   return end.card === undefined || (end.exit !== undefined && CARD_RESULTS.has(end.exit))
 }
 
+export async function setupItems(root: string, config: Config) {
+  const runner = config.card.runner
+  const boat = runner === "boat" ? config.runners.boat : undefined
+  const signIn = boat === undefined ? undefined : await signInOf(root, ["claude"])
+  const codex = boat === undefined ? undefined : await codexItem(root)
+  const setup = [
+    ...(await items(root, runner, config.runners.boat, undefined, signIn?.tools)),
+    ...(signIn === undefined ? [] : [signIn.item]),
+    ...(codex === undefined ? [] : [codex]),
+  ]
+  return { signIn, setup }
+}
+
 export async function health(root: string, config: Config, json: boolean): Promise<number> {
   const dir = await leadDir(root)
+  const { signIn, setup } = await setupItems(root, config)
   const now = Date.now()
   const table = knownFailures(root, config.knownFailures)
-  const given = config.runners.boat?.hub
-  const url =
-    given === undefined
-      ? undefined
-      : await hubUrl(given).catch((error: unknown) => {
-          if (error instanceof Failed) return undefined
-          throw error
-        })
-  const probe = given === undefined || url === undefined ? undefined : await probeHub(given, url)
   const hub = {
-    url: url ?? null,
-    status: probe?.status ?? null,
-    ms: probe?.ms ?? null,
-    ok: given === undefined || (probe?.ok ?? false),
+    url: signIn?.url ?? null,
+    status: signIn?.answer?.status ?? null,
+    ms: signIn?.answer?.ms ?? null,
+    ok: signIn === undefined || signIn.placing !== undefined,
   }
   const lines = readJobs(dir)
   const recent = [...new Set(lines.map((line) => line.job))].flatMap((job) => {
@@ -169,16 +145,19 @@ export async function health(root: string, config: Config, json: boolean): Promi
         ]
       : []
   })
-  const healthy = hub.ok && stalled.length === 0 && failed.length === 0
+  const healthy =
+    setup.every((each) => each.ok) && hub.ok && stalled.length === 0 && failed.length === 0
   if (json) {
-    console.log(JSON.stringify({ healthy, hub, stalled, failed }))
+    console.log(JSON.stringify({ healthy, setup, hub, stalled, failed }))
     return healthy ? 0 : 1
   }
+  for (const each of setup) console.log(itemLine(each))
+  const keyed = signIn?.answer
   const answer =
-    probe === undefined
+    keyed === undefined
       ? "not probed"
-      : `${probeLine(probe)}${probe.ok ? "" : `, not the ${given?.answers} within ${HUB_TIMEOUT_MS / 1000} s expected`}`
-  console.log(`hub ${hub.url ?? "(no address)"}: ${answer}`)
+      : `${probeLine(keyed)} to the profile's hub-key${hub.ok ? ", models for claude" : ""}`
+  if (signIn?.url !== undefined) console.log(`hub ${signIn.url}: ${answer}`)
   const knownLines = (known: readonly KnownFailure[]) => {
     for (const row of known) console.log(`  known failure ${row.symptom}: ${row.fix}`)
   }

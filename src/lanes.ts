@@ -209,7 +209,7 @@ export async function lanes(
     ],
     () => ({
       name: `review-${ten}`,
-      options: ["--hub", "--file", runner.review],
+      options: ["--sign-in", "claude", "--file", runner.review],
     }),
   )
   const affectedJobs = jobs("affected", "affected tests", gates ? count : 0, (shard) =>

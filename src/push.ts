@@ -6,7 +6,7 @@ import { z } from "zod"
 
 import { type Config, loadConfig } from "./config"
 import { leadDir, repositoryRoot } from "./repo"
-import { type Env, fail, git, run, say, step } from "./step"
+import { fail, git, run, say, step } from "./step"
 
 export const REMOTE = "origin"
 const PUSHES = "pushes.jsonl"
@@ -22,29 +22,17 @@ export type PushLine = z.infer<typeof pushLine>
 
 export type Check = (root: string, tip: string, ref: string) => Promise<void>
 
-export async function leakCheck(
-  config: Config,
-  root: string,
-  tip: string,
-  what: string,
-  env: Env = process.env,
-): Promise<void> {
-  say(`leak check over what a push of ${what} sends`)
-  const held = await git(root, ["for-each-ref", "--format=%(objectname)", `refs/remotes/${REMOTE}`])
-  const revisions = [tip, "--not", ...new Set(held.split("\n").filter((sha) => sha.length > 0))]
-  const ran = await run("leak check", config.leakCheck({ revisions }), {
-    cwd: root,
-    env,
-    quiet: true,
-  })
-  console.log(`${ran.stdout}${ran.stderr}`.trimEnd())
-  if (ran.code !== 0) fail(`the leak check of what ${what} sends: exit ${ran.code}`)
-}
-
 export const checkOf =
   (config: Config): Check =>
-  (root, tip, what) =>
-    leakCheck(config, root, tip, what)
+  async (root, tip, what) => {
+    say(`leak check over what a push of ${what} sends`)
+    const refs = ["for-each-ref", "--format=%(objectname)", `refs/remotes/${REMOTE}`]
+    const held = (await git(root, refs)).split("\n").filter((sha) => sha.length > 0)
+    const revisions = [tip, "--not", ...new Set(held)]
+    const ran = await run("leak check", config.leakCheck({ revisions }), { cwd: root, quiet: true })
+    console.log(`${ran.stdout}${ran.stderr}`.trimEnd())
+    if (ran.code !== 0) fail(`the leak check of what ${what} sends: exit ${ran.code}`)
+  }
 
 export async function readPushes(root: string): Promise<readonly PushLine[]> {
   const file = join(await leadDir(root), PUSHES)

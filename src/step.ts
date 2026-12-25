@@ -1,5 +1,5 @@
 import { closeSync, mkdirSync, openSync, writeFileSync } from "node:fs"
-import { dirname } from "node:path"
+import { basename, dirname } from "node:path"
 
 import { retainCommand, retainExitCleanup } from "./exit"
 
@@ -13,6 +13,7 @@ export interface StepOptions {
   readonly stdin?: Uint8Array
   readonly onStdout?: (text: string) => void
   readonly timeoutMs?: number
+  readonly secret?: boolean
 }
 
 export interface Ran {
@@ -21,6 +22,7 @@ export interface Ran {
   readonly stdout: string
   readonly stderr: string
   readonly log: string | undefined
+  readonly secret: boolean
 }
 
 const TIMEOUT_MS = 6 * 60 * 60_000
@@ -30,6 +32,9 @@ export function say(line: string): void {
 }
 
 const GROUPED = process.platform !== "win32"
+
+const named = (label: string, command: readonly string[], options: StepOptions): string =>
+  options.secret === true ? basename(command[0] ?? label) : label
 
 const signals =
   (child: ReturnType<typeof Bun.spawn>) =>
@@ -62,7 +67,8 @@ export async function run(
   command: readonly string[],
   options: StepOptions,
 ): Promise<Ran> {
-  if (options.quiet !== true) say(label)
+  const shown = named(label, command, options)
+  if (options.quiet !== true) say(shown)
   const child = Bun.spawn([...command], {
     cwd: options.cwd,
     env: options.env ?? process.env,
@@ -96,11 +102,13 @@ export async function run(
     const ran = late
       ? { code: 124, stdout, stderr: `${stderr}\nkilled after ${timeoutMs / 60_000} minutes` }
       : { code, stdout, stderr }
-    if (options.log !== undefined) {
-      mkdirSync(dirname(options.log), { recursive: true })
-      writeFileSync(options.log, `${ran.stdout}${ran.stderr}`)
+    const secret = options.secret === true
+    const log = secret ? undefined : options.log
+    if (log !== undefined) {
+      mkdirSync(dirname(log), { recursive: true })
+      writeFileSync(log, `${ran.stdout}${ran.stderr}`)
     }
-    return { label, ...ran, log: options.log }
+    return { label: shown, ...ran, log, secret }
   } finally {
     clearTimeout(timer)
     forget()
@@ -128,7 +136,7 @@ export function stop(ran: Ran): never {
   throw new Failed(
     `${ran.label}, exit ${ran.code}${where}`,
     ran.code,
-    tail(`${ran.stdout}${ran.stderr}`),
+    ran.secret ? "" : tail(`${ran.stdout}${ran.stderr}`),
   )
 }
 
@@ -147,17 +155,109 @@ export async function script(body: () => Promise<void>, failedCode?: number): Pr
   }
 }
 
-export function runNow(label: string, command: readonly string[], options: StepOptions): number {
+function runHeld(
+  label: string,
+  command: readonly string[],
+  options: StepOptions,
+  stdin: "ignore" | "inherit",
+): number {
   say(label)
   const ran = Bun.spawnSync([...command], {
     cwd: options.cwd,
     env: options.env ?? process.env,
-    stdin: "ignore",
+    stdin,
     stdout: "inherit",
     stderr: "inherit",
     timeout: TIMEOUT_MS,
   })
   return ran.exitedDueToTimeout === true ? 124 : (ran.exitCode ?? 1)
+}
+
+export function runNow(label: string, command: readonly string[], options: StepOptions): number {
+  return runHeld(label, command, options, "ignore")
+}
+
+export function runTerminal(
+  label: string,
+  command: readonly string[],
+  options: StepOptions,
+): number {
+  return runHeld(label, command, options, "inherit")
+}
+
+async function* linesOf(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+  const decoder = new TextDecoder()
+  let rest = ""
+  for await (const part of stream) {
+    const lines = (rest + decoder.decode(part, { stream: true })).split("\n")
+    rest = lines.pop() ?? ""
+    yield* lines
+  }
+  if (rest.length > 0) yield rest
+}
+
+const ignoringClosedPipe = (write: () => unknown): Promise<unknown> =>
+  Promise.resolve()
+    .then(write)
+    .catch(() => undefined)
+
+export interface Conversation {
+  readonly lines: readonly string[]
+  readonly until: (line: string) => boolean
+  readonly timeoutMs: number
+}
+
+export async function converse(
+  label: string,
+  command: readonly string[],
+  options: StepOptions & Conversation,
+): Promise<readonly string[]> {
+  const shown = named(label, command, options)
+  if (options.quiet !== true) say(shown)
+  const child = Bun.spawn([...command], {
+    cwd: options.cwd,
+    env: options.env ?? process.env,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+    detached: GROUPED,
+  })
+  const signal = signals(child)
+  const forget = retainExitCleanup(() => signal("SIGKILL"))
+  const stderr = new Response(child.stderr).text()
+  let late = false
+  const timer = setTimeout(() => {
+    late = true
+    signal("SIGKILL")
+  }, options.timeoutMs)
+  const fed = ignoringClosedPipe(async () => {
+    await child.stdin.write(options.lines.map((line) => `${line}\n`).join(""))
+    await child.stdin.flush()
+  })
+  try {
+    const read: string[] = []
+    let answered = false
+    for await (const line of linesOf(child.stdout)) {
+      read.push(line)
+      answered = options.until(line)
+      if (answered) break
+    }
+    await fed
+    await child.stdin.end()
+    const code = await child.exited
+    if (answered) return read
+    return stop({
+      label: `${shown}, no answer`,
+      code: late ? 124 : code === 0 ? 1 : code,
+      stdout: read.join("\n"),
+      stderr: late ? `${await stderr}\nkilled after ${options.timeoutMs} ms` : await stderr,
+      log: undefined,
+      secret: options.secret === true,
+    })
+  } finally {
+    clearTimeout(timer)
+    forget()
+  }
 }
 
 export async function step(
@@ -189,6 +289,7 @@ export async function git(cwd: string, args: readonly string[]): Promise<string>
 
 export interface Serving {
   readonly stdout: ReadableStream<Uint8Array>
+  readonly exited: Promise<number>
   stop(): Promise<string>
 }
 
@@ -207,6 +308,7 @@ export function serve(label: string, command: readonly string[], options: StepOp
   const stderr = new Response(child.stderr).text()
   return {
     stdout: child.stdout,
+    exited: child.exited,
     async stop() {
       signal("SIGTERM")
       const late = setTimeout(() => signal("SIGKILL"), 10_000)

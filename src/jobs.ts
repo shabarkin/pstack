@@ -194,7 +194,14 @@ export function lastWindow(lines: readonly JobLine[], now: Date): number | undef
   return until > now.getTime() ? last.window : undefined
 }
 
-const snapshotFile = z.object({ snapshot: z.string(), at: time, main: z.string() })
+export const TOOLS = ["git", "jq", "curl", "claude", "codex", "agy", "tailscale"] as const
+
+const snapshotFile = z.object({
+  snapshot: z.string(),
+  at: time,
+  main: z.string(),
+  holds: z.array(z.string()).optional(),
+})
 
 export function snapshotMade(dir: string, name: string) {
   try {

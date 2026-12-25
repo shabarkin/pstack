@@ -13,9 +13,11 @@ import {
 import { tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
+import { z } from "zod"
 import { OVER_BUDGET, overBudget } from "./budget"
 import { card } from "./card-job"
 import { type Boat, boatOf, type Config, loadConfig, VM_NAME } from "./config"
+import { type Keeper, keep } from "./forward"
 import { health } from "./health"
 import {
   admission,
@@ -43,8 +45,10 @@ import {
 import { jobHere } from "./local"
 import { masked } from "./mask"
 import { busy, giveBack, heldOn, nextPoolNames, own, pool, poolOf, take } from "./pool"
+import { type Item, itemLine, items, JOB_NEEDS, vmItems } from "./readiness"
 import { ancestor, hold, leadDir, repositoryRoot, START_LOCK } from "./repo"
-import { fail, git, run, runNow, say, script, step } from "./step"
+import { type Host, hostsOf, signInOf } from "./sign-in"
+import { type Env, fail, git, run, runNow, say, script, step } from "./step"
 import { cost, ps, snapshot, stopAll } from "./vm-ops"
 
 export const JOB_IN = "/home/user/job/in"
@@ -55,10 +59,41 @@ SECONDS EPOCHSECONDS EPOCHREALTIME LINENO SHLVL BASHPID BASH_SUBSHELL BASH_COMMA
 BASH_CMDS BASH_ARGC BASH_ARGV BASH_LINENO BASH_SOURCE FUNCNAME PIPESTATUS GROUPS DIRSTACK HISTCMD
 OPTIND TMPDIR`.split(/\s+/u)
 const FILE_NAME = /^[A-Za-z0-9][\w.#-]*$/u
+// why: `boat ai push --help` names these as read from boat's environment and pushed to a VM.
+const PROVIDER_KEYS = new Set([
+  "ANTHROPIC_API_KEY",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "OPENAI_API_KEY",
+  "OPENROUTER_API_KEY",
+  "LLMGATEWAY_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "MOONSHOT_API_KEY",
+  "MISTRAL_API_KEY",
+  "XAI_API_KEY",
+  "OPENCODE_API_KEY",
+  "GEMINI_API_KEY",
+])
+// why: the variables vm-card.sh gives a host's turn from its credentials, which no --secret gives a whole job.
+const CREDENTIAL_NAMES = new Set([
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "CLAUDE_CONFIG_DIR",
+  "CODEX_HOME",
+  "AGY_LLM_GATEWAY_URL",
+  "AGY_LLM_GATEWAY_API_KEY",
+  "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+])
 const PAUSE_MS = 60 * 60_000
 
+export interface Credential {
+  readonly host: "claude" | "codex" | "agy"
+  readonly file: string
+  readonly value: string
+}
+
 export const usage = [
-  "usage: vm job <name> <commit> [--type <size>] [--ttl <seconds>] [--also <commit>]... [--file <path>]... [--secret <NAME>]... [--out <folder>] [--hub] [--over-budget] -- <command>...",
+  "usage: vm job <name> <commit> [--type <size>] [--ttl <seconds>] [--also <commit>]... [--file <path>]... [--secret <NAME>]... [--out <folder>] [--sign-in [<hosts>]] [--over-budget] -- <command>...",
   "       vm card <id> [--base <ref>] [--effort <level>] [--builder <host>/<model>] [--ttl <seconds>] [--over-budget]",
   "       vm pool up <n> [--type <size>] [--over-budget] | pool down",
   "       vm ps [--json] | cost [--json] | health [--json] | stop-all",
@@ -81,9 +116,13 @@ const runnerNames = (boat: Boat | undefined): ReadonlySet<string> =>
         ]),
   ])
 
+export const boatEnv = (): Env =>
+  Object.fromEntries(Object.entries(process.env).filter(([name]) => !PROVIDER_KEYS.has(name)))
+
 export async function boat(args: readonly string[], stdin?: Uint8Array): Promise<string> {
   return step(`boat ${args.slice(0, 2).join(" ")}`, ["boat", ...args], {
     cwd: process.cwd(),
+    env: boatEnv(),
     quiet: true,
     ...(stdin === undefined ? {} : { stdin }),
   })
@@ -102,22 +141,24 @@ export function frames(output: string): readonly Record<string, unknown>[] {
     })
 }
 
+export const shLine = (body: string, args: readonly string[] = []): string =>
+  ["bash", "-c", quote(body), "job", ...args.map(quote)].join(" ")
+
 export async function sh(
   vm: string,
   body: string,
   args: readonly string[] = [],
   stdin?: Uint8Array,
 ): Promise<string> {
-  const line = ["bash", "-c", quote(body), "job", ...args.map(quote)].join(" ")
-  return boat(["ssh", vm, "--", line], stdin)
+  return boat(["ssh", vm, "--", shLine(body, args)], stdin)
 }
 
 export type Listed = { readonly id: string; readonly name?: string; readonly state?: string }
 
 export const live = (vm: Listed): boolean => vm.state !== "stopped"
 
-export async function listed(): Promise<readonly Listed[]> {
-  const all: unknown = JSON.parse(await boat(["list", "--all", "--json"]))
+export async function listed(which: readonly string[] = ["--all"]): Promise<readonly Listed[]> {
+  const all: unknown = JSON.parse(await boat(["list", ...which, "--json"]))
   return Array.isArray(all)
     ? (all as Listed[])
     : ((all as { sandboxes?: Listed[] }).sandboxes ?? [])
@@ -127,29 +168,65 @@ export async function vmNamed(name: string): Promise<string | undefined> {
   return (await listed()).find((vm) => vm.name === name)?.id
 }
 
+const saved = z.looseObject({ name: z.string(), status: z.string().optional() })
+// why: `boat snapshots --all --json` lists saved snapshots under `named`; its `snapshots` are filesystem ones, unnamed.
+const savedPage = z.looseObject({ named: z.array(z.unknown()) })
+
+export async function savedSnapshot(name: string): Promise<string | undefined> {
+  const out = await boat(["snapshots", "--all", "--json"])
+  const all: unknown = (() => {
+    try {
+      return JSON.parse(out)
+    } catch {
+      return fail(`boat snapshots --all --json printed no JSON: ${out.slice(0, 200)}`)
+    }
+  })()
+  const entries = savedPage.safeParse(all).data?.named ?? []
+  const found = entries
+    .flatMap((entry) => saved.safeParse(entry).data ?? [])
+    .find((entry) => entry.name === name)
+  return found === undefined ? undefined : (found.status ?? "of no state")
+}
+
+const visible = z.looseObject({
+  visibility: z.string().nullish(),
+  sandbox: z.looseObject({ visibility: z.string().nullish() }).nullish(),
+})
+
 export async function create(
   config: Boat,
   name: string,
   type: string,
   from?: string,
   ttl = DEFAULT_TTL_SECONDS,
+  label?: string,
 ): Promise<string> {
   const out = await boat([
     "new",
     ...(from === undefined ? [] : ["--from", from, "--no-snapshots"]),
-    "--environment",
-    config.environment,
+    ...(config.environment === undefined ? [] : ["--environment", config.environment]),
+    "--no-env",
     "--name",
     name,
     "--ttl",
     String(ttl),
     "--type",
     type,
+    ...(label === undefined ? [] : ["--label", label]),
     "--json",
   ])
   const ready = frames(out).find((frame) => frame.event === "ready")
   if (typeof ready?.id !== "string") fail(`boat new printed no ready VM for ${name}`)
-  return ready.id
+  const infos = frames(await boat(["info", ready.id, "--json"])).map(
+    (frame) => visible.safeParse(frame).data,
+  )
+  if (!infos.some((info) => (info?.sandbox?.visibility ?? info?.visibility) === "shared")) {
+    return ready.id
+  }
+  await boat(["delete", ready.id, "--yes"])
+  fail(
+    `boat made ${name} shared, its org's default visibility; deleted unused. Set that default to private: boat org default-visibility private`,
+  )
 }
 
 export async function remove(vm: string): Promise<void> {
@@ -173,7 +250,11 @@ export async function deleteVms(match: (name: string) => boolean): Promise<reado
 }
 
 export const probe = (label: string, vm: string, command: string) =>
-  run(label, ["boat", "ssh", vm, "--", command], { cwd: process.cwd(), quiet: true })
+  run(label, ["boat", "ssh", vm, "--", command], {
+    cwd: process.cwd(),
+    env: boatEnv(),
+    quiet: true,
+  })
 
 async function jobPid(vm: string): Promise<string | undefined> {
   const ran = await probe("job pid", vm, "cat ~/job/pid")
@@ -248,12 +329,48 @@ test -n "$1" && eval "$1" || { echo "== the job's secrets did not load: its comm
 set --
 `
 
+const CREDENTIALS_IN = `umask 077 && mkdir -p "$HOME/job" && rm -f "$HOME/job/secrets" && while read -r path data; do mkdir -p "$(dirname "$HOME/job/$path")" && printf %s "$data" | base64 -d > "$HOME/job/$path" || exit 1; done`
+
+async function credentialsIn(
+  vm: string,
+  secrets: Readonly<Record<string, string>>,
+  credentials: readonly Credential[],
+): Promise<void> {
+  const exports = Object.entries(secrets).map(
+    ([name, value]) => `export ${name}=${quote(value)} || exit 1\n`,
+  )
+  const files = [
+    ...(exports.length === 0 ? [] : [{ path: "secrets", text: exports.join("") }]),
+    ...credentials.map((each) => ({ path: `${each.host}/${each.file}`, text: each.value })),
+  ]
+  if (files.length === 0) return
+  const lines = files.map((file) => `${file.path} ${Buffer.from(file.text).toString("base64")}\n`)
+  await sh(vm, CREDENTIALS_IN, [], encoder.encode(lines.join("")))
+  const named = [...Object.keys(secrets), ...credentials.map((each) => `${each.host}/${each.file}`)]
+  say(`credentials in: ${named.join(", ")}`)
+}
+
+// why: a VM left alive keeps only what brings its work home, never a credential, a transcript or a process's log.
+const LEAVE = `rm -rf "$HOME"/.ascii/processes/*
+cd "$HOME/job" 2>/dev/null || exit 0
+find . -mindepth 1 -maxdepth 1 ! -name start ! -name pid ! -name exit ! -name out ! -name run.sh -exec rm -rf {} +`
+
+async function leave(vm: string): Promise<void> {
+  await sh(vm, LEAVE).catch((error: unknown) =>
+    say(
+      `${vm}: its credentials and logs may remain: ${error instanceof Error ? error.message : String(error)}`,
+    ),
+  )
+}
+
 const results = (config: Boat): string => `export ${config.results}="$HOME/job/out"
 mkdir -p "$${config.results}"
 `
 
+export const VM_PATH = '"$HOME/.local/bin:$HOME/.bun/bin:$PATH"'
+
 const runner = (config: Boat, command: readonly string[], head = ""): string => `#!/bin/bash
-export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH" TMPDIR="$HOME/job/tmp"
+export PATH=${VM_PATH} TMPDIR="$HOME/job/tmp"
 mkdir -p "$TMPDIR"
 ${head}cd "$HOME/"${quote(config.checkout)} || exit 1
 echo "== $(date -u +%FT%TZ) $(git rev-parse --short HEAD) on $(hostname), $(nproc) CPUs"
@@ -303,6 +420,7 @@ export async function attach(
     let held = ""
     const ran = await run(`attach ${vm}`, ["boat", "exec", vm, "--attach", pid, "--json"], {
       cwd: process.cwd(),
+      env: boatEnv(),
       quiet: true,
       onStdout: (text) => {
         const lines = `${pending}${text}`.split("\n")
@@ -342,10 +460,13 @@ async function savedExit(vm: string): Promise<number | undefined> {
   return ran.code === 0 && Number.isInteger(code) ? code : undefined
 }
 
-export function refuse(reason: string): never {
-  console.error(`REFUSED: ${reason}`)
+export function refuse(...reasons: readonly string[]): never {
+  for (const reason of reasons) console.error(`REFUSED: ${reason}`)
   process.exit(GATE_EXIT)
 }
+
+const gaps = (found: readonly Item[]): readonly string[] =>
+  found.filter((each) => !each.ok).map(itemLine)
 
 export async function pause(root: string, dir: string, resets?: Date): Promise<void> {
   const release = await hold(root, START_LOCK, true, 250)
@@ -377,16 +498,11 @@ export function endOnSignal(end: (code: number) => void, before = () => {}): () 
 const deleteOnSignal = (vm: string, end: (code: number) => void): (() => void) =>
   endOnSignal(end, () => {
     say(`interrupted: deleting ${vm}`)
-    runNow(`delete ${vm}`, ["boat", "delete", vm, "--yes"], { cwd: process.cwd() })
+    runNow(`delete ${vm}`, ["boat", "delete", vm, "--yes"], {
+      cwd: process.cwd(),
+      env: boatEnv(),
+    })
   })
-
-export async function joinHub(config: Boat, vm: string, name: string): Promise<void> {
-  await step(`the hub on ${vm}`, config.hub.join({ vm, name: name.slice(0, 63) }), {
-    cwd: process.cwd(),
-    quiet: true,
-  })
-  say(`${vm}: joined the hub as ${name}`)
-}
 
 export async function job(
   root: string,
@@ -406,14 +522,29 @@ export async function job(
     readonly builder?: string
     readonly claim?: () => Promise<void>
     readonly ttl?: number
-    readonly secrets?: readonly string[]
+    readonly secrets?: Readonly<Record<string, string>>
+    readonly credentials?: readonly Credential[]
+    readonly hosts?: readonly Host[]
     readonly pool?: boolean
   } = {},
 ): Promise<number> {
   if (!VM_NAME.test(name)) fail(`a VM name is lowercase letters, digits and '-': ${name}`)
+  const needed = gaps(await items(root, "boat", config, JOB_NEEDS))
+  if (needed.length > 0) refuse(...needed)
+  const hosts = options.hosts
+  const ttl = ttlSeconds(options.ttl, options.pool ? MACHINERY_TTL_SECONDS : DEFAULT_TTL_SECONDS)
+  const signIn = hosts === undefined ? undefined : await signInOf(root, hosts, options.builder, ttl)
+  const placing = signIn?.placing
   const dir = await leadDir(root)
   const log = logOf(dir, name)
-  const ttl = ttlSeconds(options.ttl, options.pool ? MACHINERY_TTL_SECONDS : DEFAULT_TTL_SECONDS)
+  const secrets = options.secrets ?? {}
+  const credentials = [...(options.credentials ?? []), ...(placing?.credentials ?? [])]
+  const values = [
+    ...Object.values(secrets),
+    ...credentials.map((each) => each.value),
+    ...(signIn?.values ?? []),
+  ]
+  const head = `${Object.keys(secrets).length > 0 ? SECRETS : ""}${options.head ?? ""}`
   const line = (event: JobLine["event"], more: Partial<JobLine> = {}): JobLine => ({
     at: new Date().toISOString(),
     event,
@@ -429,6 +560,7 @@ export async function job(
   let pid: string | undefined
   let on: string | undefined
   let made = true
+  let resumed = false
   let waited = false
   for (;;) {
     const release = await hold(root, START_LOCK, true, 250)
@@ -443,10 +575,16 @@ export async function job(
       pid = vm === undefined ? undefined : await jobPid(vm)
       on = pid === undefined ? undefined : holds
       made = pid === undefined
+      const ended = lines.filter((each) => each.job === name && each.event === "end").at(-1)
+      resumed = pid !== undefined && ended?.kept === true && ended.vm === vm
       const others = all.flatMap((other) =>
         other.name === undefined || other.name === name || !live(other) ? [] : [other.name],
       )
       if (pid === undefined) {
+        if (signIn !== undefined && placing === undefined) {
+          const held = await vmItems(root, config.snapshot, options.builder, signIn.tools)
+          refuse(itemLine(signIn.item), ...gaps(held))
+        }
         const gate = admission(dir, kinds, name, others, process.pid)
         if (gate.refused !== undefined) refuse(gate.refused)
         wait = gate.wait
@@ -477,6 +615,10 @@ export async function job(
         if (over !== undefined) refuse(over)
       }
       if (wait === undefined) {
+        if (made) {
+          const lacking = gaps(await vmItems(root, config.snapshot, options.builder, signIn?.tools))
+          if (lacking.length > 0) refuse(...lacking)
+        }
         await options.claim?.()
         appendJob(dir, line("start", { ...(on === undefined ? {} : { on }), made }))
       }
@@ -510,9 +652,11 @@ export async function job(
     )
   }
   let forget = () => {}
+  let keeper: Keeper | undefined
   try {
     if (vm !== undefined && pid !== undefined) {
-      say(`${name}: attaching again to ${vm}`)
+      say(`${name}: ${resumed ? "finishing the job kept" : "attaching again"} on ${vm}`)
+      if (!resumed && signIn?.forward !== undefined) keeper = await keep(vm, signIn.forward)
     } else {
       if (made && vm !== undefined) {
         say(`${name}: deleting a leftover VM ${vm}`)
@@ -526,14 +670,27 @@ export async function job(
         if (!made) await boat(["extend", using, "--ttl", String(ttl)])
         say(`${name}: VM ${using} (${type})${on === undefined ? "" : `, ${on} of the pool`}`)
         await codeIn(root, config, using, commit, options.branch, options.also)
+        await credentialsIn(using, secrets, credentials)
+        if (placing?.join !== undefined) {
+          if (signIn?.forward !== undefined) keeper = await keep(using, signIn.forward)
+          const { body, args, input } = placing.join(name)
+          await sh(using, body, args, encoder.encode(input))
+          say(`${using}: signed in to ${signIn?.url} as ${name}`)
+        }
         await options.prepare?.(using)
-        pid = await start(using, runner(config, command, options.head))
+        pid = await start(using, runner(config, command, head))
       } catch (error) {
-        await remove(using)
+        await keeper?.stop()
+        await removeOrLeave(name, using, log)
         throw error
       }
     }
-    const attached = await attach(vm, pid, log, options.secrets)
+    const saved = resumed ? await savedExit(vm) : undefined
+    const attached =
+      saved === undefined
+        ? await Promise.race([attach(vm, pid, log, values), ...(keeper ? [keeper.failed] : [])])
+        : { code: saved, output: existsSync(log) ? readFileSync(log, "utf8") : "" }
+    await keeper?.stop()
     code = attached.code
     output = attached.output
     if (code === undefined) {
@@ -544,24 +701,33 @@ export async function job(
       await options.after?.(vm, code)
     } catch (error) {
       kept = true
+      await leave(vm)
       say(`${name}: kept ${vm} with its work; run the same command again to finish (log: ${log})`)
       throw error
     }
     if (on !== undefined) freed = await giveBack(config, dir, vm, on, pid)
     if (freed) return code
-    try {
-      await remove(vm)
-    } catch {
-      say(`${name}: ${vm} was not deleted; its time to live ends it (boat delete ${vm} --yes)`)
-    }
+    await removeOrLeave(name, vm, log)
     return code
   } finally {
     forget()
+    await keeper?.stop()
     try {
       if (code === 75 && spends(kinds, name)) await pause(root, dir, spendOf(output).resets)
     } finally {
       end(code ?? 1)
     }
+  }
+}
+
+async function removeOrLeave(name: string, vm: string, log: string): Promise<void> {
+  try {
+    await remove(vm)
+  } catch {
+    await leave(vm)
+    say(
+      `${name}: ${vm} was not deleted; its time to live ends it (boat delete ${vm} --yes; log: ${log})`,
+    )
   }
 }
 
@@ -576,19 +742,6 @@ async function filesIn(vm: string, files: readonly string[]): Promise<void> {
       bytes,
     )
   }
-}
-
-async function secretsIn(vm: string, secrets: Readonly<Record<string, string>>): Promise<void> {
-  const lines = Object.entries(secrets).map(
-    ([name, value]) => `export ${name}=${quote(value)} || exit 1\n`,
-  )
-  await sh(
-    vm,
-    'umask 077 && mkdir -p "$HOME/job" && cat > "$HOME/job/secrets"',
-    [],
-    encoder.encode(lines.join("")),
-  )
-  say(`secrets in: ${Object.keys(secrets).join(", ")}`)
 }
 
 async function resultsOut(vm: string, folder: string): Promise<void> {
@@ -656,10 +809,13 @@ export async function cli(config: Config): Promise<void> {
   if (command !== "job") fail(usage)
   const split = args.indexOf("--")
   const rest = split < 0 ? [] : args.slice(split + 1)
+  const flags = (split < 0 ? args : args.slice(0, split)).map((arg, at, all) =>
+    arg === "--sign-in" && (all[at + 1] ?? "-").startsWith("-") ? "--sign-in=claude" : arg,
+  )
   const parsed = (() => {
     try {
       return parseArgs({
-        args: split < 0 ? args : args.slice(0, split),
+        args: flags,
         allowPositionals: true,
         options: {
           type: { type: "string", default: "default" },
@@ -667,7 +823,7 @@ export async function cli(config: Config): Promise<void> {
           file: { type: "string", multiple: true, default: [] },
           secret: { type: "string", multiple: true, default: [] },
           out: { type: "string" },
-          hub: { type: "boolean", default: false },
+          "sign-in": { type: "string" },
           also: { type: "string", multiple: true, default: [] },
         },
       })
@@ -678,7 +834,9 @@ export async function cli(config: Config): Promise<void> {
   const [name, ref, ...extra] = parsed.positionals
   if (name === undefined || ref === undefined || extra.length > 0 || rest.length === 0) fail(usage)
   if (!VM_NAME.test(name)) fail(`a VM name is lowercase letters, digits and '-': ${name}`)
-  const { type, file: files, secret: names, hub } = parsed.values
+  const { type, file: files, secret: names } = parsed.values
+  const signIn = parsed.values["sign-in"]
+  const hosts = signIn === undefined ? undefined : hostsOf(signIn)
   const taken = files.map((file) => basename(file))
   for (const [index, file] of files.entries()) {
     if (!existsSync(file) || !statSync(file).isFile()) fail(`--file ${file}: no such file`)
@@ -692,6 +850,7 @@ export async function cli(config: Config): Promise<void> {
       const value = process.env[secret]
       if (!SECRET_NAME.test(secret)) fail(`--secret ${secret}: no variable's name`)
       if (reserved.has(secret)) fail(`--secret ${secret}: a name the job's runner sets or needs`)
+      if (CREDENTIAL_NAMES.has(secret)) fail(`--secret ${secret}: a name a host's credential sets`)
       if (value === undefined || value === "") fail(`--secret ${secret}: this environment has none`)
       return [secret, value]
     }),
@@ -707,19 +866,15 @@ export async function cli(config: Config): Promise<void> {
   )
   if (boatConfig === undefined)
     process.exit(await jobHere(root, kinds, name, commit, rest, files, out))
-  const head = `${names.length > 0 ? SECRETS : ""}${out === undefined ? "" : results(boatConfig)}`
   process.exit(
     await job(root, boatConfig, kinds, name, commit, type, rest, {
       ...(ttl === undefined ? {} : { ttl }),
       also,
-      secrets: Object.values(secrets),
-      pool: !hub && !spends(kinds, name) && !isApart(kinds, name),
-      prepare: async (vm) => {
-        await filesIn(vm, files)
-        if (names.length > 0) await secretsIn(vm, secrets)
-        if (hub) await joinHub(boatConfig, vm, name)
-      },
-      head,
+      secrets,
+      ...(hosts === undefined ? {} : { hosts }),
+      pool: hosts === undefined && !spends(kinds, name) && !isApart(kinds, name),
+      prepare: (vm) => filesIn(vm, files),
+      ...(out === undefined ? {} : { head: results(boatConfig) }),
       ...(out === undefined ? {} : { after: (vm: string) => resultsOut(vm, out) }),
     }),
   )

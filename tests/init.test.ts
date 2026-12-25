@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import {
   cpSync,
   existsSync,
@@ -18,6 +19,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
 import { loadConfig } from "../src/config"
+import { inTerminal } from "./terminal"
 
 const PSTACK = resolve(import.meta.dir, "..", "src", "pstack.ts")
 const SKILLS = resolve(import.meta.dir, "..", "skills")
@@ -52,10 +54,24 @@ beforeEach(() => {
 
 afterEach(() => rmSync(scratch, { recursive: true, force: true }))
 
-function git(...args: string[]): string {
-  const ran = spawnSync("git", args, { cwd: root, env, encoding: "utf8" })
+function gitIn(cwd: string, ...args: string[]): string {
+  const ran = spawnSync("git", args, { cwd, env, encoding: "utf8" })
   if (ran.status !== 0) throw new Error(`git ${args.join(" ")}: ${ran.stderr}`)
   return ran.stdout
+}
+
+const git = (...args: string[]): string => gitIn(root, ...args)
+
+function initIn(
+  cwd: string,
+  ...args: string[]
+): { readonly status: number | null; readonly output: string } {
+  const ran = spawnSync(process.execPath, ["run", PSTACK, "init", ...args], {
+    cwd,
+    env,
+    encoding: "utf8",
+  })
+  return { status: ran.status, output: `${ran.stdout}${ran.stderr}` }
 }
 
 function pstack(...args: string[]): { readonly status: number | null; readonly output: string } {
@@ -66,6 +82,16 @@ function pstack(...args: string[]): { readonly status: number | null; readonly o
   })
   return { status: ran.status, output: `${ran.stdout}${ran.stderr}` }
 }
+
+function repository(path: string, origin?: string): string {
+  mkdirSync(path, { recursive: true })
+  gitIn(path, "init", "--quiet", "--initial-branch=main")
+  if (origin !== undefined) gitIn(path, "remote", "add", "origin", origin)
+  return path
+}
+
+const identity = (address: string): string =>
+  createHash("sha256").update(address).digest("hex").slice(0, 8)
 
 function files(dir = root): Readonly<Record<string, string>> {
   return Object.fromEntries(
@@ -119,6 +145,69 @@ test("pstack init in an empty git repository writes a config pstack loads with t
     lanes: [],
     problems: [],
   })
+}, 30_000)
+
+test("pstack init --runner boat writes a config pstack loads with the boat runner, its checkout the folder's name made a VM name and its snapshot that name and origin's identity, every other boat key at its default, and prints the next steps; one folder name with two origins gives two snapshots, two clones of one repository one, a folder named job checks out as job-repo, and with no origin it refuses, naming git remote add origin and writing nothing", () => {
+  git("remote", "add", "origin", "git@GitHub.com:acme/app.git")
+  const ran = initIn(root, "--runner", "boat")
+  expect(ran.status, ran.output).toBe(0)
+  const config = loadConfig(root)
+  expect(config.card.runner).toBe("boat")
+  expect(config.runners.boat).toEqual({
+    snapshot: `a-service-${identity("github.com/acme/app")}`,
+    checkout: "a-service",
+    prelude: "",
+    results: "PSTACK_OUT",
+    clean: "",
+    warm: [],
+    snapshotType: "default",
+  })
+  expect(ran.output).toContain(`from the snapshot a-service-${identity("github.com/acme/app")}`)
+  expect(ran.output).toContain("pstack vm health")
+
+  const other = repository(join(scratch, "other", "a service"), "https://github.com/acme/other")
+  const clone = repository(join(scratch, "clone", "a service"), "https://github.com/acme/app")
+  const job = repository(join(scratch, "job"), "https://github.com/acme/job.git")
+  for (const dir of [other, clone, job]) {
+    const made = initIn(dir, "--runner", "boat")
+    expect(made.status, made.output).toBe(0)
+  }
+  expect(loadConfig(other).runners.boat?.snapshot).toBe(
+    `a-service-${identity("github.com/acme/other")}`,
+  )
+  expect(loadConfig(clone).runners.boat?.snapshot).toBe(config.runners.boat?.snapshot)
+  expect(loadConfig(job).runners.boat).toMatchObject({
+    checkout: "job-repo",
+    snapshot: `job-repo-${identity("github.com/acme/job")}`,
+  })
+
+  const lone = repository(join(scratch, "lone"))
+  const refused = initIn(lone, "--runner", "boat")
+  expect(refused.status).not.toBe(0)
+  expect(refused.output).toContain("git remote add origin <url>")
+  expect(readdirSync(lone)).toEqual([".git"])
+}, 30_000)
+
+test("pstack init with no --runner and no terminal writes the local runner and names --runner boat, and in a terminal asks where card jobs run and writes the boat runner on 2", async () => {
+  git("remote", "add", "origin", "https://github.com/acme/app.git")
+  const plain = initIn(root)
+  expect(plain.status, plain.output).toBe(0)
+  expect(loadConfig(root).card.runner).toBe("local")
+  expect(plain.output).toContain("--runner boat")
+
+  const asked = repository(join(scratch, "asked", "a service"), "https://github.com/acme/app.git")
+  const terminal = inTerminal([process.execPath, "run", PSTACK, "init"], { cwd: asked, env })
+  try {
+    await terminal.shows("Where do card jobs run?")
+    await terminal.shows("Choose 1 or 2 [1]: ")
+    terminal.type("2\r")
+    expect(await terminal.exited).toBe(0)
+  } finally {
+    terminal.close()
+  }
+  const config = loadConfig(asked)
+  expect(config.card.runner).toBe("boat")
+  expect(config.runners.boat?.checkout).toBe("a-service")
 }, 30_000)
 
 test("pstack init where a file it writes exists exits non-zero, names that file and changes nothing", () => {

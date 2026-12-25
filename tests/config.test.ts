@@ -48,12 +48,6 @@ const ADAPTER = `export default {
       clean: "make clean",
       warm: ["deps.lock"],
       setup: { script: "tools/setup.sh", prepare: ({ out, main }) => ["./tools/prepare", out, main] },
-      hub: {
-        url: ["./tools/hub", "url"],
-        join: ({ vm, name }) => ["./tools/hub", "join", vm, name],
-        probe: "/health",
-        answers: 204,
-      },
     },
   },
 }
@@ -101,15 +95,14 @@ test("a repository's pstack.config.ts loads, and its commands build each call's 
     "m1",
   ])
   expect(config.runners.boat?.snapshot).toBe("a-snapshot")
-  expect(config.runners.boat?.hub.join({ vm: "vm-1", name: "card-a" })).toEqual([
-    "./tools/hub",
-    "join",
-    "vm-1",
-    "card-a",
+  expect(config.runners.boat?.setup?.prepare({ out: "o1", main: "m1" })).toEqual([
+    "./tools/prepare",
+    "o1",
+    "m1",
   ])
 })
 
-test("a missing or invalid config fails to load and names its file or the failing key", () => {
+test("a missing or invalid config fails to load and names its file or the failing key, runners.boat.hub among them, since the VMs' sign-in is pstack's", () => {
   expect(() => loadConfig(repository("none"))).toThrow(/^no pstack\.config\.ts at /u)
   const noGate = repository("no gate", ADAPTER.replace(GATE_COMMAND, ""))
   expect(() => loadConfig(noGate)).toThrow(/gate\.command/u)
@@ -117,6 +110,19 @@ test("a missing or invalid config fails to load and names its file or the failin
   expect(() => loadConfig(textPaths)).toThrow(/lanes\.0\.paths/u)
   const badSnapshot = repository("bad snapshot", ADAPTER.replace('"a-snapshot"', '"A snapshot"'))
   expect(() => loadConfig(badSnapshot)).toThrow(/runners\.boat\.snapshot/u)
+  const jobCheckout = repository(
+    "job checkout",
+    ADAPTER.replace('checkout: "service"', 'checkout: "job"'),
+  )
+  expect(() => loadConfig(jobCheckout)).toThrow(/runners\.boat\.checkout/u)
+  const ownHub = repository(
+    "own hub",
+    ADAPTER.replace(
+      'warm: ["deps.lock"],',
+      'warm: ["deps.lock"],\n      hub: { url: ["./tools/hub"], join: () => ["./tools/hub"], probe: "/health", answers: 204 },',
+    ),
+  )
+  expect(() => loadConfig(ownHub)).toThrow(/runners\.boat: Unrecognized key: "hub"/u)
   const badBuild = repository(
     "bad build",
     ADAPTER.replace('["./tools/leaks", ...revisions]', "revisions.length"),

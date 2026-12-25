@@ -19,6 +19,7 @@ const RULES = "- Run only the card's own scenario, red first."
 
 const CLAUDE = String.raw`#!/bin/sh
 printf '%s\n' "$*" | tr '\n' ' ' >> "$HOME/claude-calls"; echo >> "$HOME/claude-calls"
+env >> "$HOME/claude.env"
 case "$*" in
   *dev-build*)
     if [ -f .dev/todo/demo.md ]; then
@@ -163,4 +164,20 @@ test("a card job on the local runner is refused with 69 at maxJobs or at STOP be
   expect(limited.status, limited.output).toBe(75)
   expect(existsSync(lead("pause-until"))).toBe(true)
   expect(card().status).toBe(69)
+}, 60_000)
+
+test("a card job on the local runner gives each provider variable of its environment to its own host's turns alone: Claude's turns keep ANTHROPIC_API_KEY without OPENAI_API_KEY, and a repository check that prints its environment holds neither", () => {
+  const anthropic = `made-up-anthropic-${process.pid}`
+  const openai = `made-up-openai-${process.pid}`
+  writeConfig(root, "local", RULES, ["env"])
+  git(["commit", "--quiet", "-am", "a check that prints its environment"])
+  env = { ...env, ANTHROPIC_API_KEY: anthropic, OPENAI_API_KEY: openai }
+  const ran = card()
+  expect(ran.status, ran.output).toBe(0)
+  const claude = readFileSync(join(home, "claude.env"), "utf8")
+  expect(claude).toContain(`ANTHROPIC_API_KEY=${anthropic}`)
+  expect(claude).not.toContain(openai)
+  const check = readFileSync(lead("jobs", "card-demo", "check-1.out"), "utf8")
+  expect(check).toContain(`HOME=${home}`)
+  for (const value of [anthropic, openai]) expect(check).not.toContain(value)
 }, 60_000)

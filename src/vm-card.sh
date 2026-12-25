@@ -18,14 +18,23 @@
 #      data-loss or concurrency, which the board checks), it stops.
 # The builder and the reviewer may start sub-agents, one level deep; a Claude turn's cost,
 # total_cost_usd, is its session's, its sub-agents' included.
-# Its files are in the job's folder, PSTACK_JOB (~/job by default). A login hub, when the runner joined
-# one, left the job's Claude settings and Codex config there, which every host then reaches it with,
-# agy through its LLM gateway at the hub's URL and key; without one, each host uses this machine's own
-# sign-in. While a turn runs, a `working` line at most every 5 minutes its host writes events; each
-# turn's result goes to the job's output, with its cost for Claude and its tokens for Codex and agy,
+# Its files are in the job's folder, PSTACK_JOB (~/job by default), and each host's credentials in its
+# <host>/ there: Claude's settings.json (its base URL and token, CLAUDE_CONFIG_DIR the folder) or its
+# token (CLAUDE_CODE_OAUTH_TOKEN, with no ANTHROPIC_* variable), Codex's CODEX_HOME, agy's settings.json
+# (its LLM gateway's URL and key); a host with none uses this machine's own sign-in. Only that host's
+# turns get them, after the provider variables of that host the script inherited (none with Claude's
+# token), which it unsets at its start: a check and a merge run with none. Every value of those
+# files, a JSON string, a line's value after its `=` or a whole line, of 16 characters or more, prints
+# as ***, so no log of the job's output holds one. Before the first turn, each of pstack's skills a boat
+# job brought to the job's pstack/ folder, beside their LEDGER.md, is linked into the checkout's
+# .agents/skills and .claude/skills where it holds no
+# entry of that name, each link in .git/info/exclude. While a turn runs, a `working` line at most every
+# 5 minutes its host writes events; each turn's result goes to the job's output, with its cost for Claude
+# and its tokens for Codex and agy,
 # and for a Codex turn that reported rate limits the fullest window's use and reset (`window <n>%,
 # resets <time>`), which the runner reads into jobs.jsonl. Exit 0: the review passed; 2: CHANGES
-# after the last fix round; 75: a turn hit a usage limit; 1: a turn failed.
+# after the last fix round; 75: a turn hit a usage limit; 1: a turn failed, a refused sign-in named
+# as `== <host>: the VM's sign-in was refused: pstack setup --reconfigure`.
 #
 # With `--diff <main>` it runs only a review of `git diff <main>...HEAD` before a fast landing: one
 # turn of Claude Code (Opus at xhigh) with dev-review's checklist and the repository's guides
@@ -42,24 +51,102 @@ else
 fi
 host=${builder%%/*} model=${builder#*/}
 job=${PSTACK_JOB:-$HOME/job}
+
+# placed: each value of the hosts' credentials, the longest first.
+# why: a shorter one, a model's name or "1h", is no secret and would mask ordinary words.
+placed() {
+  local file
+  for file in "$job"/claude/* "$job"/codex/* "$job"/agy/*; do
+    [ -f "$file" ] || continue
+    jq -r '.. | strings' "$file" 2> /dev/null
+    sed -E 's/^[^=]*=[[:space:]]*//; s/^"(.*)"[[:space:]]*$/\1/' "$file"
+  done | awk 'length($0) >= 16' | sort -u | awk '{ print length($0) "\t" $0 }' | sort -rn | cut -f 2-
+}
+
+# why: boat keeps a VM process's output in a file there, so a value is masked before it leaves the script.
+if [ -z "${PSTACK_MASKED:-}" ]; then
+  mask=$(placed)
+  PSTACK_MASKED=1 bash "$0" "$@" 2>&1 | PSTACK_MASK=$mask awk '
+    BEGIN { n = split(ENVIRON["PSTACK_MASK"], value, "\n") }
+    {
+      line = $0
+      for (i = 1; i <= n; i++) {
+        shown = ""
+        while ((at = index(line, value[i])) > 0) {
+          shown = shown substr(line, 1, at - 1) "***"
+          line = substr(line, at + length(value[i]))
+        }
+        line = shown line
+      }
+      print line
+      fflush()
+    }'
+  exit "${PIPESTATUS[0]}"
+fi
+
+claude_env="" codex_env="" agy_env=""
+for name in $(compgen -e); do
+  case $name in
+    ANTHROPIC_* | CLAUDE_CODE_OAUTH_TOKEN | CLAUDE_CONFIG_DIR) claude_env+="export $name=$(printf %q "${!name}");" ;;
+    OPENAI_* | CODEX_*) codex_env+="export $name=$(printf %q "${!name}");" ;;
+    GEMINI_* | AGY_*) agy_env+="export $name=$(printf %q "${!name}");" ;;
+    OPENROUTER_API_KEY | LLMGATEWAY_API_KEY | DEEPSEEK_API_KEY | MOONSHOT_API_KEY | MISTRAL_API_KEY | XAI_API_KEY | OPENCODE_API_KEY) ;;
+    *) continue ;;
+  esac
+  unset "$name"
+done
 settings="$job/claude/settings.json"
 if [ -f "$settings" ]; then
-  ANTHROPIC_BASE_URL=$(jq -er '.env.ANTHROPIC_BASE_URL' "$settings") || exit 1
-  ANTHROPIC_AUTH_TOKEN=$(jq -er '.env.ANTHROPIC_AUTH_TOKEN' "$settings") || exit 1
-  unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
-  export ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN CLAUDE_CONFIG_DIR="$job/claude" CODEX_HOME="$job/codex"
-  export AGY_LLM_GATEWAY_URL=$ANTHROPIC_BASE_URL AGY_LLM_GATEWAY_API_KEY=$ANTHROPIC_AUTH_TOKEN
-  export AGY_LLM_GATEWAY_WIRE_PROTOCOL=openai
+  url=$(jq -er '.env.ANTHROPIC_BASE_URL' "$settings") || exit 1
+  key=$(jq -er '.env.ANTHROPIC_AUTH_TOKEN' "$settings") || exit 1
+  claude_env+="unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN; export CLAUDE_CONFIG_DIR=$(printf %q "$job/claude") ANTHROPIC_BASE_URL=$(printf %q "$url") ANTHROPIC_AUTH_TOKEN=$(printf %q "$key");"
 fi
-export DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 AGY_CLI_DISABLE_AUTO_UPDATE=1
+if [ -f "$job/claude/token" ]; then
+  claude_env="export CLAUDE_CODE_OAUTH_TOKEN=$(printf %q "$(cat "$job/claude/token")");"
+fi
+if [ -d "$job/codex" ]; then codex_env+="export CODEX_HOME=$(printf %q "$job/codex");"; fi
+gateway="$job/agy/settings.json"
+if [ -f "$gateway" ]; then
+  url=$(jq -er '.env.AGY_LLM_GATEWAY_URL' "$gateway") || exit 1
+  key=$(jq -er '.env.AGY_LLM_GATEWAY_API_KEY' "$gateway") || exit 1
+  agy_env+="export AGY_LLM_GATEWAY_URL=$(printf %q "$url") AGY_LLM_GATEWAY_API_KEY=$(printf %q "$key") AGY_LLM_GATEWAY_WIRE_PROTOCOL=openai;"
+fi
+unset url key
 
-# failed <name> <messages>: a failed turn's errors, then exit 75 when its messages or stderr name a
-# usage limit, else 1. The messages are the failure's own text, never a transcript or an event's
-# numbers (a token count can hold 429), and 429 counts only as an HTTP status.
+# signed_in <host> <command>...: <command> with that host's credentials and provider variables alone.
+signed_in() {
+  local exports
+  case $1 in
+    claude) exports=$claude_env ;;
+    codex) exports=$codex_env ;;
+    agy) exports=$agy_env ;;
+  esac
+  shift
+  (eval "$exports" && exec "$@")
+}
+
+export DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 AGY_CLI_DISABLE_AUTO_UPDATE=1
+exclude=$(git rev-parse --git-path info/exclude)
+for skill in "$job"/pstack/skills/*/; do
+  [ -d "$skill" ] || continue
+  for folder in .agents/skills .claude/skills; do
+    link="$folder/$(basename "$skill")"
+    [ -e "$link" ] || [ -L "$link" ] || {
+      mkdir -p "$folder" "$(dirname "$exclude")" && echo "/$link" >> "$exclude" && ln -s "${skill%/}" "$link"
+    }
+  done
+done
+
+# failed <name> <messages> <host>: a failed turn's errors, then exit 75 when its messages or stderr
+# name a usage limit, else 1, naming <host>'s sign-in as refused when they name an authentication
+# error, a 401 or an expired OAuth token. The messages are the failure's own text, never a transcript
+# or an event's numbers (a token count can hold 429), and 429 and 401 count only as an HTTP status.
 failed() {
   tail -n 20 "$job/$1.err"
   if grep -qiE 'usage limit|rate.?limit|limit reached|(status|code|error|http)[^0-9a-z]{0,3}429|429 too many' \
     "$2" "$job/$1.err"; then exit 75; fi
+  if grep -qiE 'authentication_error|oauth token (has )?expired|(status|code|error|http)[^0-9a-z]{0,3}401|401 unauthorized' \
+    "$2" "$job/$1.err"; then echo "== $3: the VM's sign-in was refused: pstack setup --reconfigure"; fi
   exit 1
 }
 
@@ -83,7 +170,7 @@ turn() {
   local name=$1 turn_model=$2 level=$3
   shift 3
   local out="$job/$name.json"
-  claude -p "$@" --model "$turn_model" --effort "$level" \
+  signed_in claude claude -p "$@" --model "$turn_model" --effort "$level" \
     --permission-mode bypassPermissions --output-format stream-json --verbose \
     2> "$job/$name.err" | progress "$name" > "$job/$name.jsonl"
   local code=${PIPESTATUS[0]}
@@ -94,7 +181,7 @@ turn() {
   jq -r '.result // empty' "$out" 2>/dev/null | tail -n 60
   if [ "$code" -ne 0 ] || [ "$(jq -r '.is_error // false' "$out" 2>/dev/null)" = true ]; then
     jq -r '.result // empty' "$out" > "$job/$name.failure" 2>/dev/null
-    failed "$name" "$job/$name.failure"
+    failed "$name" "$job/$name.failure" claude
   fi
 }
 
@@ -105,7 +192,7 @@ codex_turn() {
   local name=$1 prompt=$2
   local out="$job/$name.jsonl"
   if [ -n "$session" ]; then set -- exec resume "$session"; else set -- exec; fi
-  codex "$@" --json --dangerously-bypass-approvals-and-sandbox -m "$model" \
+  signed_in codex codex "$@" --json --dangerously-bypass-approvals-and-sandbox -m "$model" \
     -c "model_reasoning_effort=$effort" "$prompt" \
     < /dev/null 2> "$job/$name.err" | progress "$name" > "$out"
   local code=${PIPESTATUS[0]}
@@ -122,7 +209,7 @@ codex_turn() {
     jq -rRn 'inputs | fromjson? | select(.type == "turn.failed" or .type == "error") |
       .error.message // .message // empty' "$out" > "$job/$name.failure"
     cat "$job/$name.failure"
-    failed "$name" "$job/$name.failure"
+    failed "$name" "$job/$name.failure" codex
   fi
 }
 
@@ -133,7 +220,7 @@ agy_turn() {
   local name=$1 prompt=$2
   local out="$job/$name.jsonl" result="$job/$name.json"
   if [ -n "$session" ]; then set -- --conversation "$session"; else set --; fi
-  agy -p "$prompt" "$@" --model "$model" --effort "$effort" \
+  signed_in agy agy -p "$prompt" "$@" --model "$model" --effort "$effort" \
     --dangerously-skip-permissions --output-format stream-json \
     < /dev/null 2> "$job/$name.err" | progress "$name" > "$out"
   local code=${PIPESTATUS[0]}
@@ -142,7 +229,7 @@ agy_turn() {
   jq -r '.response // empty' "$result" 2>/dev/null | tail -n 60
   if [ "$code" -ne 0 ] || [ "$(jq -r '.status // empty' "$result" 2>/dev/null)" != SUCCESS ]; then
     jq -r '.error // empty' "$result" > "$job/$name.failure" 2>/dev/null
-    failed "$name" "$job/$name.failure"
+    failed "$name" "$job/$name.failure" agy
   fi
 }
 

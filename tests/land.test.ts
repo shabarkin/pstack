@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test"
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import {
   existsSync,
@@ -11,6 +11,8 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
+
+import { integrate } from "../src/integrate"
 
 const ADAPTER = resolve(import.meta.dir, "adapter.ts")
 
@@ -258,6 +260,26 @@ test("a batch of two reviewed cards lands from main as one merge of each; its re
   ).toEqual(["tests/b.test.ts", "tests/web.test.ts"])
   expect(lines(join(state, "landed"))).toEqual([tip])
 }, 120_000)
+
+test("two batches integrated in the same second each get a branch of their own at their own tip", async () => {
+  card("a", { "docs/a.md": "# A\n" })
+  card("b", { "docs/b.md": "# B\n" })
+  git(["config", "user.name", "test"])
+  git(["config", "user.email", "test@localhost"])
+  const main = remoteMain()
+  setSystemTime(new Date("2026-01-01T10:00:00Z"))
+  try {
+    const first = await integrate(root, main, ["card/a"])
+    const second = await integrate(root, main, ["card/b"])
+    expect(second.branch).not.toBe(first.branch)
+    expect([first, second].map(({ branch }) => git(["rev-parse", branch]))).toEqual([
+      first.tip,
+      second.tip,
+    ])
+  } finally {
+    setSystemTime()
+  }
+}, 60_000)
 
 test("a batch leaves out a card whose merge into main conflicts, naming it, and lands the rest", () => {
   const a = card("a", { "docs/a.md": "# A\n" })

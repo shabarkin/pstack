@@ -34,7 +34,6 @@ export interface Adapter {
   readonly config: Config
   readonly runner: Runner
   readonly check: Check
-  readonly ready: (root: string) => Promise<void>
   readonly known: (root: string, log: string | undefined) => void
   readonly after: (root: string, landed: string) => Promise<unknown>
 }
@@ -199,7 +198,7 @@ function stopped(
   )
 }
 
-async function trustedMain({ ready }: Adapter, root: string, main: string): Promise<void> {
+async function trustedMain(root: string, main: string): Promise<void> {
   const [checkout] = await worktrees(root)
   if (checkout?.branch !== "main") {
     fail(
@@ -215,7 +214,6 @@ async function trustedMain({ ready }: Adapter, root: string, main: string): Prom
       `refused: main at ${main.slice(0, 10)} is not origin/main at ${remote?.slice(0, 10) ?? "none"}`,
     )
   }
-  await ready(root)
 }
 
 async function trustedCards(root: string, ref: string, main: string, tip: string): Promise<void> {
@@ -339,7 +337,7 @@ async function land(adapter: Adapter, given: Given, options: Options): Promise<s
   const root = await repositoryRoot()
   const release = await hold(root, MERGE_LOCK)
   const main = await git(root, ["rev-parse", "--verify", "refs/heads/main^{commit}"])
-  await trustedMain(adapter, root, main)
+  await trustedMain(root, main)
   await trustedGate(root, main, options.fast, config.lanes)
   const refs = "tip" in given ? [given.tip] : given.batch.map((card) => `card/${card}`)
   for (const each of refs) {
@@ -486,7 +484,6 @@ export const landing = (config: Config): Adapter => ({
     parallel: config.runners.boat !== undefined,
   },
   check: checkOf(config),
-  ready: async () => {},
   known: (root, log) => sayKnown(root, config.knownFailures, log),
   after: (root, landed) => afterLand(root, landed, afterOf(config)),
 })
