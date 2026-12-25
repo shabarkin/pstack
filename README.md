@@ -588,6 +588,10 @@ call's facts (a commit, a shard, the affected test files) is a function that ret
 | `card` | the runner (`local` or `boat`), the checks run after a build, the build's rules, and the guides a fast landing's review names |
 | `runners.boat` | boat's snapshot and checkout, both required, and with defaults (below) its environment, prelude, results, clean, warm, snapshot type and setup |
 
+`gate.command` is given `main`, `tip`, `affected` (the test files `affected.list` named), `own` (the test files the change
+adds or edits), and, when it is split or has earlier times, `shard` and `times`. A flake, a test that passes its rerun,
+should fail the gate only in a file of `own`: the change wrote that test, while an affected one may have been flaky before.
+
 Each landing job writes JUnit XML to its results folder, which pstack reads for its verdicts, flakes and times
 (`LEDGER.md`, How a change lands).
 
