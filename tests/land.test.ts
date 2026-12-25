@@ -331,6 +331,93 @@ test("the gate is told the affected tests, and apart from them the test files th
   ])
 }, 60_000)
 
+const REPAIRS = CONFIG.replace(
+  'command: () => ["sh", "lanes/gate.sh"]',
+  `command: () => ["sh", "lanes/gate.sh", "./tests"],
+    only: ({ files }) => ["sh", "lanes/gate.sh", ...files]`,
+)
+
+const TOLD = `printf '%s\\n' "$@" > "$LANES/told"\n${GATE.replaceAll("./tests", '"$@"')}`
+
+const adds = (sum: number) =>
+  scenario("b adds", `  expect(1 + 1).toBe(${sum})`)
+
+const COUNTS = scenario("c counts", "  expect(1).toBe(1)")
+
+const told = () => lines(join(lanes, "told"))
+
+function redThen(
+  repair: Readonly<Record<string, string>>,
+  between: () => void = () => {},
+): Ran {
+  mainMoves({ "pstack.config.ts": REPAIRS, "lanes/gate.sh": TOLD })
+  card("a", { "web/page.ts": "export const page = 2\n", "tests/b.test.ts": adds(3) })
+  const red = land("--batch", "a")
+  expect(red.status, red.output).toBe(1)
+  expect(told()).toEqual(["./tests"])
+  between()
+  card("a", { "tests/b.test.ts": adds(2), ...repair })
+  return land("--batch", "a")
+}
+
+test("a landing that repairs a red gate in test files alone runs the failed file and the edited one, and the rest that passed stand in, though main's docs moved; the gate then holds at its tree", () => {
+  mainMoves({ "tests/c.test.ts": COUNTS })
+  const landed = redThen({ "tests/web.test.ts": `${FLAKY}\n` }, () =>
+    mainMoves({ "service.md": "# The service\n" }),
+  )
+  expect(landed.status, landed.output).toBe(0)
+  expect(told()).toEqual(["tests/b.test.ts", "tests/web.test.ts"])
+  expect(lanesAt(remoteMain())).toEqual([
+    { lane: "gate", passed: true },
+    { lane: "web", passed: true },
+  ])
+}, 120_000)
+
+test("a repair that changes one line outside the tests runs the whole gate", () => {
+  const landed = redThen({ "b/add.ts": "export const add = 2\n" })
+  expect(landed.status, landed.output).toBe(0)
+  expect(told()).toEqual(["./tests"])
+}, 120_000)
+
+test("a repair runs again a file that flaked in the red gate", () => {
+  mainMoves({ "tests/c.test.ts": COUNTS })
+  write({ flaky: "" }, lanes)
+  const landed = redThen({})
+  expect(landed.status, landed.output).toBe(0)
+  expect(told()).toEqual(["tests/b.test.ts", "tests/web.test.ts"])
+}, 120_000)
+
+test("a second repair stands on what the first one ran and on what stood in for it", () => {
+  const c = scenario("c adds", `  expect(existsSync(join(lanes, "c red"))).toBe(false)`)
+  mainMoves({ "tests/c.test.ts": c })
+  write({ "c red": "" }, lanes)
+  const red = redThen({ "tests/b.test.ts": adds(4) }, () => rmSync(join(lanes, "c red")))
+  expect(red.status, red.output).toBe(1)
+  expect(told()).toEqual(["tests/b.test.ts", "tests/c.test.ts"])
+  card("a", { "tests/b.test.ts": adds(2) })
+  const landed = land("--batch", "a")
+  expect(landed.status, landed.output).toBe(0)
+  expect(told()).toEqual(["tests/b.test.ts"])
+}, 120_000)
+
+test("a gate that is red though each test it names passed leaves nothing to stand in", () => {
+  mainMoves({
+    "pstack.config.ts": REPAIRS,
+    "lanes/gate.sh": `printf '%s\\n' "$@" > "$LANES/told"
+"$BUN" test --reporter=junit --reporter-outfile="$OUT/gate.junit.xml" "$@"
+[ ! -e "$LANES/dies" ] || exit 9
+`,
+  })
+  write({ dies: "" }, lanes)
+  card("a", { "web/page.ts": "export const page = 2\n" })
+  expect(land("--batch", "a").status).toBe(9)
+  rmSync(join(lanes, "dies"))
+  card("a", { "tests/b.test.ts": adds(2) })
+  const landed = land("--batch", "a")
+  expect(landed.status, landed.output).toBe(0)
+  expect(told()).toEqual(["./tests"])
+}, 120_000)
+
 test("red checks start no other job and name every failed check", () => {
   const before = remoteMain()
   card("a", { "web/page.ts": "export const page = 2\n" })

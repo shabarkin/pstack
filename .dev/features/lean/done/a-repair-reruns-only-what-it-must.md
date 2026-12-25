@@ -32,3 +32,14 @@ A one-line fix of a test is a new tree, so `main-gate.ts: passedLanes` finds no 
 1. After one red test, a fix to that test alone runs that file and lands with no other.
 2. A repair that touches one line of product code, or whose `main` moved in product code, runs the full gate.
 3. A test file whose run died, or that flaked, never stands in.
+
+## Result
+
+`src/repairs.ts` keeps, for the last ten red gates, the test files that passed (`red-gates.json` in the lead's folder). A
+full landing whose tip differs from one of them in test files and docs-only paths alone runs `gate.only` on the rest. The
+key is optional, so a repository without it runs whole gates as before. pstack's own config sets it.
+
+- Scenarios in `tests/land.test.ts`: the repair, a product line, a flaked file, a second repair, a red gate that names no
+  failure. Each of the five rules was removed once and its scenario failed.
+- The whole suite: 168 pass, 1 skipped, 0 fail.
+- Gap: a repair runs its files in one job, with no shards. A fast landing's later gate on `main` always runs whole.

@@ -47,6 +47,7 @@ const configSchema = z.strictObject({
       shard,
       times: name.optional(),
     }),
+    only: command({ main: commit, tip: commit, files: words, own: words }).optional(),
     shards: z.int().positive(),
     tests: z.function({ input: [z.string()], output: z.boolean() }),
     times: name,

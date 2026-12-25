@@ -22,6 +22,7 @@ import { type Job, lanes, type Route, type Runner } from "./lanes"
 import { LOCAL_IN } from "./local"
 import { GATE, type LaneResult, trustedGate, writeLanes } from "./main-gate"
 import { type Check, checkedPush, checkOf, type OwnerSaid } from "./push"
+import { recordRedGate } from "./repairs"
 import {
   ancestor,
   branchTip,
@@ -376,6 +377,11 @@ async function land(adapter: Adapter, given: Given, options: Options): Promise<s
     ...before.lines,
   ])
   if (before.failed !== undefined) {
+    const gate = before.ran.filter(({ name }) => name === GATE)
+    if (gate.some(({ lane }) => lane.code !== 0)) {
+      const jobs = gate.map(({ results, lane }) => ({ results, red: lane.code !== 0 }))
+      await recordRedGate(root, tip, plan.repair?.stand ?? [], jobs)
+    }
     const covering =
       "batch" in given && integration !== undefined
         ? await coveredBy(root, main, integration.merged, config.gate.covers)
