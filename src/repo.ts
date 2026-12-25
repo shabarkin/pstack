@@ -78,14 +78,13 @@ export async function sibling(root: string, name: string): Promise<string> {
 export const lockPath = async (root: string, name: string): Promise<string> =>
   join(await leadDir(root), name)
 
-export async function hold(
-  root: string,
-  name: string,
+export async function holdFile(
+  path: string,
   wait = false,
   every = 20_000,
+  waiting: (held: string) => void = () => {},
 ): Promise<() => void> {
-  const path = await lockPath(root, name)
-  for (;;) {
+  for (let tries = 0; ; tries += 1) {
     try {
       const release = takeLock(path)
       const forget = retainExitCleanup(release)
@@ -96,7 +95,15 @@ export async function hold(
     } catch (error) {
       if (!(error instanceof LockHeld)) throw error
       if (!wait) fail(error.message, error.exitCode)
+      if (tries === 0) waiting(error.message)
       await Bun.sleep(every)
     }
   }
 }
+
+export const hold = async (
+  root: string,
+  name: string,
+  wait = false,
+  every = 20_000,
+): Promise<() => void> => holdFile(await lockPath(root, name), wait, every)

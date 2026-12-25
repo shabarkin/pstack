@@ -40,7 +40,6 @@ const scripts: Readonly<Record<string, () => Promise<void>>> = {
         parallel: true,
       },
       check: adapter.check,
-      ready: async () => {},
       known: () => {},
       after: async (_root, landed) => note("landed", landed),
     }),

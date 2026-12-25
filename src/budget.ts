@@ -1,7 +1,8 @@
 import { z } from "zod"
 
-import { fail } from "./step"
 import { readLimits } from "./jobs"
+import { itemLine, missing, READ_STARTS, STARTS } from "./readiness"
+import { Failed, fail } from "./step"
 import { boat, frames, refuse } from "./vm"
 
 export const OVER_BUDGET = "PSTACK_OVER_BUDGET"
@@ -36,13 +37,25 @@ export async function starts(dir: string) {
   }
 }
 
-export const startsLine = (at: Starts): string =>
-  `starts: ${at.used} of ${at.limit} in 24 h, budget ${at.budget}, ${at.nextUsd === null ? "starts blocked" : `next start $${at.nextUsd.toFixed(2)}`}, wallet $${at.walletUsd.toFixed(2)}${at.freesAt === null ? "" : `, the window frees at ${at.freesAt}`}`
+export const startsLine = (at: Starts): string => `starts: ${startsCounts(at)}`
+
+export const startsCounts = (at: Starts): string =>
+  `${at.used} of ${at.limit} in 24 h, budget ${at.budget}, ${at.nextUsd === null ? "starts blocked" : `next start $${at.nextUsd.toFixed(2)}`}, wallet $${at.walletUsd.toFixed(2)}${at.freesAt === null ? "" : `, the window frees at ${at.freesAt}`}`
+
+export async function paidStart(dir: string): Promise<string | undefined> {
+  const at = await starts(dir)
+  return at.over ? startsLine(at) : undefined
+}
 
 export async function overBudget(dir: string): Promise<string | undefined> {
   if (process.env[OVER_BUDGET] === "1") return undefined
-  const at = await starts(dir)
-  return at.over ? `${startsLine(at)}: run it on this machine or wait` : undefined
+  try {
+    const over = await paidStart(dir)
+    return over === undefined ? undefined : `${over}: run it on this machine or wait`
+  } catch (error) {
+    if (!(error instanceof Failed)) throw error
+    return itemLine(missing(STARTS, error.message, READ_STARTS))
+  }
 }
 
 export async function refuseOverBudget(dir: string): Promise<void> {

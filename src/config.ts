@@ -25,26 +25,21 @@ const command = <Facts extends z.core.$ZodShape>(facts: Facts) =>
 
 const boatSchema = z.strictObject({
   snapshot: z.string().regex(VM_NAME),
-  environment: name,
-  checkout: name,
-  prelude: z.string(),
-  results: name,
-  clean: z.string(),
-  warm: words,
-  setup: z.strictObject({ script: name, prepare: command({ out: name, main: commit }) }),
-  hub: z.strictObject({
-    url: argv,
-    join: command({ vm: name, name }),
-    probe: z.string().startsWith("/"),
-    answers: z.int(),
-  }),
+  environment: name.optional(),
+  checkout: name.refine((folder) => folder !== "job", "job is the runner's own folder, ~/job"),
+  prelude: z.string().default(""),
+  results: name.default("PSTACK_OUT"),
+  clean: z.string().default(""),
+  warm: words.default([]),
+  snapshotType: name.default("default"),
+  setup: z.strictObject({ script: name, prepare: command({ out: name, main: commit }) }).optional(),
 })
 
 export type Boat = z.infer<typeof boatSchema>
 
 const configSchema = z.strictObject({
   gate: z.strictObject({
-    command: command({ main: commit, tip: commit, first: words, shard, times: name.optional() }),
+    command: command({ main: commit, tip: commit, affected: words, shard, times: name.optional() }),
     shards: z.int().positive(),
     tests: z.function({ input: [z.string()], output: z.boolean() }),
     times: name,
@@ -87,7 +82,7 @@ export function boatOf(config: Config): Boat {
 
 export function loadConfig(root: string): Config {
   const file = join(root, CONFIG_FILE)
-  if (!existsSync(file)) fail(`no ${CONFIG_FILE} at ${root}`)
+  if (!existsSync(file)) fail(`no ${CONFIG_FILE} at ${root}; next: pstack init`)
   const loaded = configSchema.safeParse((require(file) as { readonly default?: unknown }).default)
   if (!loaded.success) {
     const keys = loaded.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`)

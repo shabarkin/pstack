@@ -13,6 +13,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -20,11 +21,15 @@ import { join, resolve } from "node:path"
 
 import { loadConfig } from "../src/config"
 import { readRows, spendRefusal, spentToday } from "../src/jobs"
+import { landing } from "../src/land"
+import { lanes } from "../src/lanes"
 import { poolOf, take } from "../src/pool"
 import { standInBoat, UNDER_BUDGET } from "./boat"
-import { CHECKOUT, PSTACK, POOL, waitFor, writeConfig } from "./vm"
+import { startHub } from "./hub"
+import { CHECKOUT, COPIES, PSTACK, POOL, signIn, TOKEN, waitFor, writeConfig } from "./vm"
 
 const GATE_EXIT = 69
+const SIGNED_IN = resolve(import.meta.dir, "signed-in.ts")
 
 let scratch: string
 let root: string
@@ -60,6 +65,9 @@ beforeEach(() => {
   env = {
     ...Object.fromEntries(inherited),
     HOME: join(scratch, "home"),
+    XDG_CONFIG_HOME: join(scratch, "config"),
+    CODEX_HOME: join(scratch, "home", ".codex"),
+    PSTACK_SECRET_STORE: "file",
     GIT_CONFIG_GLOBAL: gitConfig,
     GIT_CONFIG_NOSYSTEM: "1",
   }
@@ -82,8 +90,8 @@ beforeEach(() => {
     PATH: `${join(scratch, "fake bin")}:${env.PATH ?? ""}`,
     BOAT_STATE: state,
     BOAT_BUN: process.execPath,
-    HUB_URL: "https://hub.test",
   }
+  signIn(root, env, COPIES, { "claude-token": TOKEN })
 })
 
 afterEach(() => rmSync(scratch, { recursive: true, force: true }))
@@ -470,7 +478,11 @@ test("vm pool up <n> [--type <size>] brings that type's pool to n VMs, each made
   expect(vm(["pool", "up", "3", "--over-budget"]).status).toBe(0)
   expect(made().slice(2)).toEqual([`${POOL}1`])
   expect(vm(["pool", "up", "1", "--type", "large", "--over-budget"]).status).toBe(0)
-  expect(boatCalls().at(-1)).toMatch(/^new .*--name pool-a-snapshot-large-1 .*--type large /u)
+  expect(
+    boatCalls()
+      .filter((call) => call.startsWith("new "))
+      .at(-1),
+  ).toMatch(/^new .*--name pool-a-snapshot-large-1 .*--type large /u)
 
   listVms([`${POOL}1`, `${POOL}2`, `${POOL}3`, "land-gate-z"], [`${POOL}4`])
   const down = vm(["pool", "down"])
@@ -478,9 +490,9 @@ test("vm pool up <n> [--type <size>] brings that type's pool to n VMs, each made
   expect(deleted()).toEqual([`${POOL}1`, `${POOL}3`, `${POOL}4`])
 }, 60_000)
 
-test("with a pool up a --hub job, a job that runs a model, a batch job and a card each make a VM of their own and delete it, the hub joining the --hub job's and the card's, while a --secret job runs on the pool and leaves the secret it wrote to its TMPDIR and its output in no file of the VM, boat's log of its process among them; a pool VM whose clean or kill of its job fails is deleted and goes to no other job, and one whose job's results did not come home goes to no other job until the same command brings them home and gives it back", () => {
+test("with a pool up a --sign-in claude job, a job that runs a model, a batch job and a card each make a VM of their own and delete it, the profile's Claude token placed on the --sign-in job's and the card's alone, while a --secret job runs on the pool and leaves the secret it wrote to its TMPDIR and its output in no file of the VM, boat's log of its process among them; a pool VM whose clean or kill of its job fails is deleted and goes to no other job, and one whose job's results did not come home goes to no other job until the same command brings them home and gives it back", () => {
   pooled(2)
-  const alone = [["land-gate-u", "--hub"], ["review-r"], ["batchlist-t"]]
+  const alone = [["land-gate-u", "--sign-in", "claude"], ["review-r"], ["batchlist-t"]]
   for (const [job = "", ...more] of alone) {
     const ran = vm(["job", job, "main", ...more, "--", "true"])
     expect(ran.status, ran.output).toBe(0)
@@ -493,9 +505,13 @@ test("with a pool up a --hub job, a job that runs a model, a batch job and a car
     names,
   ])
   expect(deleted()).toEqual(names)
-  expect(readFileSync(join(state, "hub-joins"), "utf8")).toBe(
-    "land-gate-u land-gate-u\ncard-demo card-demo\n",
-  )
+  const tokens = names.map((name) => join(state, name, "job", "claude", "token"))
+  expect(tokens.map((file) => existsSync(file) && readFileSync(file, "utf8"))).toEqual([
+    TOKEN,
+    false,
+    false,
+    TOKEN,
+  ])
 
   const value = `made-up-${process.pid}-value`
   const secret = vm(
@@ -547,6 +563,193 @@ test("with a pool up a --hub job, a job that runs a model, a batch job and a car
     other,
     other,
     undefined,
+  ])
+}, 60_000)
+
+test("the review a fast landing starts carries the sign-in: run with the flags lanes.ts gives it and a hub profile, its VM holds Claude's file alone, and with a profile of login copies, its VM holds the profile's claude-token in job/claude/token and no other host's folder", async () => {
+  const tip = git(["rev-parse", "main"])
+  const config = loadConfig(root)
+  const route = { fast: true, ui: undefined, shards: 1 }
+  const logs = join(scratch, "logs")
+  const plan = await lanes(config, landing(config).runner, root, logs, tip, tip, ["a.ts"], route)
+  const review = plan.before.find((each) => each.lane === "review")
+  if (review === undefined) throw new Error("a fast landing started no review")
+  const key = `made-up-hub-key-${process.pid}`
+  const folder = join(scratch, "hub")
+  mkdirSync(folder)
+  writeFileSync(join(folder, "hub key"), key)
+  writeFileSync(join(folder, "hub models"), JSON.stringify(["claude-test"]))
+  const hub = await startHub(folder)
+  const placed = (): readonly string[] => {
+    const ran = vm(["job", review.name, "main", ...review.options, "--", "true"])
+    expect(ran.status, ran.output).toBe(0)
+    return ["claude", "codex", "agy"].filter((host) =>
+      existsSync(join(state, review.name, "job", host)),
+    )
+  }
+  try {
+    signIn(
+      root,
+      env,
+      { hub: { transport: "tailscale", url: hub.url, tag: "tag:test" } },
+      { "hub-key": key, "tailscale-auth-key": `made-up-auth-key-${process.pid}` },
+    )
+    fakeCommand("sudo", 'if [ "$1" = -n ]; then shift; fi\nexec "$@"')
+    fakeCommand("tailscale", "true")
+    expect(placed()).toEqual(["claude"])
+  } finally {
+    hub.stop()
+  }
+
+  signIn(root, env, COPIES, { "claude-token": TOKEN })
+  expect(placed()).toEqual(["claude"])
+  expect(readFileSync(join(state, review.name, "job", "claude", "token"), "utf8")).toBe(TOKEN)
+}, 60_000)
+
+test("vm job --hub is refused as an unknown flag, and --sign-in with a host other than claude, codex or agy, each before its start line and any boat call", () => {
+  for (const flags of [["--hub"], ["--sign-in", "grok"], ["--sign-in", "claude,"]]) {
+    const ran = vm(["job", "land-gate-h", "main", ...flags, "--", "true"])
+    expect(ran.status, ran.output).toBe(1)
+  }
+  expect(boatCalls()).toEqual([])
+  expect(jobs()).toEqual([])
+})
+
+test("vm job --secret NAME is refused, before its start line and any boat call, when NAME is a variable a host's credential sets in its turn; a card job's credentials go up in one boat ssh that base64-decodes them, each landing in job/<host>/<file> on the VM byte for byte with mode 0600 and masked in the job's log here, and a job's --secret values go up in one such ssh and reach its command", () => {
+  const taken = [
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CODEX_HOME",
+    "AGY_LLM_GATEWAY_API_KEY",
+  ]
+  const refused = taken.map(
+    (name) =>
+      vm(["job", "land-gate-x", "main", "--secret", name, "--", "true"], {
+        [name]: `made-up-${name.toLowerCase()}-${process.pid}`,
+      }).status,
+  )
+  expect(refused).toEqual(taken.map(() => 1))
+  expect([jobs(), boatCalls()]).toEqual([[], []])
+
+  const credentials = [
+    {
+      host: "claude",
+      file: "settings.json",
+      value: `${JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: "https://gateway.test",
+          ANTHROPIC_AUTH_TOKEN: `made-up-claude-${process.pid}`,
+        },
+      })}\n`,
+    },
+    {
+      host: "codex",
+      file: "config.toml",
+      value: `model_provider = "gateway"\n\n[model_providers.gateway]\nbase_url = "https://gateway.test/v1"\nexperimental_bearer_token = "made-up-codex-${process.pid}"\n`,
+    },
+  ]
+  frames("card-demo", `${PASSED}${credentials[0]?.value}`, 0)
+  const signedIn = spawnSync(process.execPath, ["run", SIGNED_IN, "demo"], {
+    cwd: root,
+    env,
+    input: JSON.stringify(credentials),
+    encoding: "utf8",
+  })
+  expect(signedIn.status, `${signedIn.stdout}${signedIn.stderr}`).toBe(0)
+  const uploads = (on: string): readonly string[] =>
+    boatCalls().filter((call) => call.startsWith(`ssh ${on} `) && call.includes("base64 -d"))
+  expect(uploads("card-demo")).toHaveLength(1)
+  expect(
+    credentials.map(({ host, file }) => {
+      const path = join(state, "card-demo", "job", host, file)
+      return { text: readFileSync(path, "utf8"), mode: statSync(path).mode & 0o777 }
+    }),
+  ).toEqual(credentials.map(({ value }) => ({ text: value, mode: 0o600 })))
+  expect(readFileSync(join(lead, "logs", "vm", "card-demo.log"), "utf8")).not.toContain(
+    `made-up-claude-${process.pid}`,
+  )
+
+  const probes = { PROBE_A: `made-up-a-${process.pid}`, PROBE_B: `made-up-b-${process.pid}` }
+  const both = vm(
+    [
+      ...["job", "land-gate-p", "main", "--secret", "PROBE_A", "--secret", "PROBE_B"],
+      ...["--", "sh", "-c", 'test "$PROBE_A" = "$0" && test "$PROBE_B" = "$1"'],
+      probes.PROBE_A,
+      probes.PROBE_B,
+    ],
+    probes,
+  )
+  expect(both.status, both.output).toBe(0)
+  expect(jobs().at(-1)).toMatchObject({ job: "land-gate-p", on: expect.stringMatching(POOL) })
+  expect(uploads(jobs().at(-1)?.on ?? "")).toHaveLength(1)
+}, 60_000)
+
+const keysHeld = (): readonly string[] =>
+  existsSync(join(state, "keys"))
+    ? readFileSync(join(state, "keys"), "utf8").split("\n").filter(Boolean)
+    : []
+
+const newFlags = (): readonly Record<string, unknown>[] =>
+  boatCalls()
+    .filter((call) => call.startsWith("new "))
+    .map((call) => ({
+      name: /--name (\S+)/u.exec(call)?.[1],
+      environment: /--environment (\S+)/u.exec(call)?.[1],
+      noEnv: call.split(" ").includes("--no-env"),
+    }))
+
+test("with made-up provider keys in the caller's environment, a snapshot, a pool job and a card job end 0 with no boat call's environment holding any of them, each VM made with --no-env and the config's environment", () => {
+  const keys = Object.fromEntries(
+    ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY"].map(
+      (name) => [name, `made-up-${name.toLowerCase()}-${process.pid}`],
+    ),
+  )
+  writeFileSync(join(root, "setup.sh"), "exit 0\n")
+  const snapshot = vm(["snapshot"], keys)
+  expect(snapshot.status, snapshot.output).toBe(0)
+  const job = vm(["job", "land-gate-a", "main", "--", "true"], keys)
+  expect(job.status, job.output).toBe(0)
+  frames("card-demo", PASSED, 0)
+  const card = vm(["card", "demo"], keys)
+  expect(card.status, card.output).toBe(0)
+  expect(keysHeld()).toEqual([])
+  expect(newFlags()).toEqual(
+    ["a-snapshot-build", `${POOL}1`, "card-demo"].map((name) => ({
+      name,
+      environment: "jobs",
+      noEnv: true,
+    })),
+  )
+}, 60_000)
+
+test("a VM boat made shared is deleted before any ssh to it, and a pool job, pool up and the snapshot fail with exit 1 naming the visibility, the job with its end line and pool up with each VM's, none given to the pool", () => {
+  writeFileSync(join(state, "shared"), "")
+  writeFileSync(join(root, "setup.sh"), "exit 0\n")
+  const ran = [
+    vm(["job", "land-gate-a", "main", "--", "true"]),
+    vm(["pool", "up", "2"]),
+    vm(["snapshot"]),
+  ]
+  expect(ran.map(({ status, output }) => [status, output.includes("shared")])).toEqual(
+    ran.map(() => [1, true]),
+  )
+  expect([...deleted()].sort()).toEqual([...made()].sort())
+  expect(boatCalls().filter((call) => /^(?:ssh|exec|extend) /u.test(call))).toEqual([])
+  const lines = (job: string) =>
+    jobs()
+      .filter((line) => line.job === job)
+      .map(({ event, on, exit, freed }) => [event, on, exit ?? null, freed ?? null])
+  expect([lines("land-gate-a"), lines("pool-up")]).toEqual([
+    [
+      ["start", `${POOL}1`, null, null],
+      ["end", `${POOL}1`, 1, null],
+    ],
+    [
+      ["start", `${POOL}1`, null, null],
+      ["start", `${POOL}2`, null, null],
+      ["end", `${POOL}1`, 1, null],
+      ["end", `${POOL}2`, 1, null],
+    ],
   ])
 }, 60_000)
 
@@ -681,10 +884,80 @@ test("a card whose branch origin holds is refused before a VM is made", () => {
   expect(git(["branch", "--list", "card/demo"])).toBe("")
 }, 60_000)
 
+test("a card job with boat signed out exits with the gate's code before card/<id> exists, before its start line and before boat new, printing the next step health prints", () => {
+  frames("card-demo", PASSED, 0)
+  writeFileSync(join(state, "signed-out"), "")
+  const ran = vm(["card", "demo"])
+  expect(ran.status, ran.output).toBe(GATE_EXIT)
+  expect(ran.output).toContain("next: boat onboard")
+  expect(git(["branch", "--list", "card/demo"])).toBe("")
+  expect(jobs()).toEqual([])
+  expect(made()).toEqual([])
+  expect(boatCalls().filter((call) => /^(?:list|limits) /u.test(call))).toEqual([])
+}, 60_000)
+
+test("a sign-in secret whose file is open to others refuses a card job and a --sign-in job, and a boat limits that fails a card job and a pool job, each with the gate's code and the item's line before card/<id>, its start line and boat new; health --json lists both as missing items", () => {
+  const profile = "gate-profile"
+  writeLead({ "sign-in.json": JSON.stringify({ profile }) })
+  const profiles = join(env.XDG_CONFIG_HOME ?? "", "pstack", "profiles")
+  mkdirSync(profiles, { recursive: true })
+  writeFileSync(join(profiles, `${profile}.json`), JSON.stringify({ logins: ["claude"] }))
+  const set = spawnSync(process.execPath, ["run", PSTACK, "secret", "set", "claude-token"], {
+    cwd: root,
+    env,
+    input: `made-up-claude-token-${process.pid}`,
+    encoding: "utf8",
+  })
+  expect(set.status, `${set.stdout}${set.stderr}`).toBe(0)
+  const token = join(env.XDG_CONFIG_HOME ?? "", "pstack", "secrets", profile, "claude-token")
+  frames("card-demo", PASSED, 0)
+  const refusedNaming = (line: string, ...commands: readonly (readonly string[])[]) => {
+    for (const args of commands) {
+      const ran = vm(args)
+      expect(ran.status, ran.output).toBe(GATE_EXIT)
+      expect(ran.output).toContain(line)
+    }
+  }
+
+  chmodSync(token, 0o644)
+  refusedNaming(
+    `missing the VMs' sign-in: ${token} is open to others (mode 644); next: chmod 600 '${token}'`,
+    ["card", "demo"],
+    ["job", "land-gate-x", "main", "--sign-in", "claude", "--", "true"],
+  )
+
+  chmodSync(token, 0o600)
+  writeFileSync(join(state, "limits-fails"), "")
+  refusedNaming(
+    "missing starts: boat limits --json, exit 1; next: boat limits --json",
+    ["card", "demo"],
+    ["job", "land-gate-y", "main", "--", "true"],
+  )
+  expect([git(["branch", "--list", "card/demo"]), jobs(), made()]).toEqual(["", [], []])
+
+  chmodSync(token, 0o644)
+  const ran = vm(["health", "--json"])
+  const report = (() => {
+    try {
+      return JSON.parse(ran.output.trim().split("\n").at(-1) ?? "") as {
+        readonly setup: readonly { readonly item: string; readonly ok: boolean }[]
+      }
+    } catch {
+      throw new Error(`health printed no object: ${ran.output}`)
+    }
+  })()
+  expect(ran.status).toBe(1)
+  expect(
+    ["the VMs' sign-in", "starts"].map((name) => report.setup.find(({ item }) => item === name)),
+  ).toMatchObject([
+    { item: "the VMs' sign-in", ok: false },
+    { item: "starts", ok: false },
+  ])
+}, 60_000)
+
 test("STOP refuses a card job, a batch's run job and a fast landing's review, naming it, and no lane's job", () => {
   frames("card-demo", PASSED, 0)
   const refusedBy = (files: Readonly<Record<string, string>>, reason: string) => {
-    rmSync(lead, { recursive: true, force: true })
     writeLead(files)
     const ran = vm(["card", "demo"])
     expect(ran.status, ran.output).toBe(GATE_EXIT)

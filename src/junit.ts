@@ -6,6 +6,7 @@ export interface Case {
   readonly name: string
   readonly verdict: "passed" | "failed" | "skipped"
   readonly seconds: number
+  readonly error?: string
 }
 
 export interface Results {
@@ -47,7 +48,9 @@ export function junitCases(xml: string): readonly Case[] | undefined {
     if (open === undefined) return
     const had = cases.get(keyOf(open))
     const verdict = had?.verdict === "failed" ? "failed" : open.verdict
-    cases.set(keyOf(open), { ...open, verdict, seconds: (had?.seconds ?? 0) + open.seconds })
+    const error = had?.error ?? open.error
+    const seconds = (had?.seconds ?? 0) + open.seconds
+    cases.set(keyOf(open), { ...open, verdict, seconds, ...(error === undefined ? {} : { error }) })
     open = undefined
   }
   for (const [, end, tag, attributes = "", empty] of xml.replace(UNREAD, "").matchAll(TAG)) {
@@ -76,7 +79,10 @@ export function junitCases(xml: string): readonly Case[] | undefined {
       }
     } else if (open !== undefined && end !== "/") {
       const verdict = tag === "skipped" ? "skipped" : "failed"
-      if (open.verdict !== "failed") open = { ...open, verdict }
+      const error = verdict === "failed" ? of.message : undefined
+      if (open.verdict !== "failed") {
+        open = { ...open, verdict, ...(error === undefined ? {} : { error }) }
+      }
     }
   }
   close()

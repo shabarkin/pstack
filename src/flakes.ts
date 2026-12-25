@@ -57,7 +57,7 @@ export async function recordFlakes(
   const since = now.getTime() - FLAKE_DAYS * 86_400_000
   mkdirSync(folder, { recursive: true })
   for (const { lane, file: path, test } of flaky) {
-    say(`a flake, not gating, in the ${lane} lane: ${path} > ${test}`)
+    say(`a flake in the ${lane} lane: ${path} > ${test}`)
     const before = earlier.filter(
       (each) => each.file === path && each.test === test && Date.parse(each.at) >= since,
     )

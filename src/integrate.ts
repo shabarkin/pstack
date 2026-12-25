@@ -1,3 +1,4 @@
+import { branchTip } from "./repo"
 import { fail, git, run, say } from "./step"
 
 export interface Integration {
@@ -6,11 +7,18 @@ export interface Integration {
   readonly merged: readonly string[]
 }
 
-const branchName = (now: Date): string =>
-  `integration/land-${now
+async function freeBranch(root: string, now: Date): Promise<string> {
+  const time = now
     .toISOString()
     .replace(/[-:]/gu, "")
-    .replace(/\.\d+Z$/u, "Z")}`
+    .replace(/\.\d+Z$/u, "Z")
+  const first = `integration/land-${time}`
+  let branch = first
+  for (let nth = 2; (await branchTip(root, branch)) !== undefined; nth += 1) {
+    branch = `${first}-${nth}`
+  }
+  return branch
+}
 
 export interface Side {
   readonly name: string
@@ -65,7 +73,7 @@ export async function integrate(
   main: string,
   refs: readonly string[],
 ): Promise<Integration> {
-  const branch = branchName(new Date())
+  const branch = await freeBranch(root, new Date())
   const sides: Side[] = []
   for (const ref of refs) {
     sides.push({ name: ref, commit: await git(root, ["rev-parse", "--verify", `${ref}^{commit}`]) })
@@ -84,13 +92,13 @@ export async function coveredBy(
   root: string,
   main: string,
   refs: readonly string[],
-  files: readonly string[],
   covers: (test: string, path: string) => boolean,
-): Promise<readonly string[]> {
-  const covered: string[] = []
+): Promise<(test: string) => readonly string[]> {
+  const changed: { readonly ref: string; readonly paths: readonly string[] }[] = []
   for (const ref of refs) {
-    const changed = (await git(root, ["diff", "--name-only", `${main}...${ref}`])).split("\n")
-    if (changed.some((path) => files.some((test) => covers(test, path)))) covered.push(ref)
+    const paths = (await git(root, ["diff", "--name-only", `${main}...${ref}`])).split("\n")
+    changed.push({ ref, paths })
   }
-  return covered
+  return (test) =>
+    changed.filter(({ paths }) => paths.some((path) => covers(test, path))).map(({ ref }) => ref)
 }

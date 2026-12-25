@@ -63,7 +63,7 @@ Every host, in every reply to the owner:
    sentence defines them.
 5. Give an ETA as the remaining named steps with their measured durations, as a range. Say so as
    soon as a step runs over.
-6. Name the evidence for each claim: what ran, where (a VM or the laptop), on which commit. Never
+6. Name the evidence for each claim: what ran, where (a VM or this machine), on which commit. Never
    write "passes", "fixed" or "demonstrated" without it.
 7. Say where each change lives: a mockup, uncommitted, a branch, `main`, or pushed.
 8. Decide everything outside the owner's decisions yourself, record each choice where it governs
@@ -106,9 +106,13 @@ develop, and the product.
 
 | Route | When | Before `main` moves | After `main` moves |
 |---|---|---|---|
-| Small | no risk path (the repository's, or a card's `risk:`), under 150 lines outside the tests, the docs-only paths and Markdown, in one area; or any size and area on the owner's "quick" or "just merge" (`--quick --reason "<the owner's words>"`), never a risk path or a big feature's branch | `pstack land --fast <tip>`: one Opus review, the checks and the affected tests when the gate has not passed at its tree, at once, beside each lane its paths start that has not passed at its tree; a tip that changes only the docs-only paths and Markdown no build or test reads, none of it published, or whose every lane passed at its tree, the review alone | `main`'s full gate, less each lane that passed at its tree, holding only the next landing |
+| Small | no risk path (the repository's, or a card's `risk:`), under 150 lines outside the tests, the docs-only paths and Markdown, in one area; or any size and area on the owner's "quick" or "just merge" (`--quick --reason "<the owner's words>"`), never a risk path or a big feature's branch | `pstack land --fast <tip>`: the checks, then one Opus review and the affected tests when the gate has not passed at its tree, at once, beside each lane its paths start that has not passed at its tree; a tip that changes only the docs-only paths and Markdown no build or test reads, none of it published, or whose every lane passed at its tree, the review alone | `main`'s full gate, less each lane that passed at its tree, holding only the next landing |
 | Card | a loose card too big for the small route, or a card of a feature that changes only how we develop | the card's VM: its build, its own checks, the format and design checks and the Opus review; then `pstack land` with the other reviewed cards as one batch: its full gate, and each lane its paths start, less each lane that passed at its tree (none for the docs-only paths and Markdown alone) | nothing more |
 | Big feature | a feature whose cards change the product, or one the owner calls big | cards merged into `feature/<name>` with no gate; on the owner's merge, the whole-feature review, then `pstack land feature/<name>`: its one full gate, beside each lane its paths start | nothing more |
+
+A landing's checks run first and alone: red ones start nothing else. Every other job then runs to its end,
+and one list, `logs/land/failures.json` in the lead's folder, holds every failure: its lane, file, test, error
+and log, and in a batch the cards it covers. Fix them all, then land again.
 
 Each landing job writes JUnit XML to its results folder: `<name>.junit.xml`, and `<name>.rerun.junit.xml`
 for each test's last run after reruns. A lane the config names passes only when its JUnit names a test

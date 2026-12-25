@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, rmSync } from "node:fs"
 import { basename, join } from "node:path"
 import { parseArgs } from "node:util"
 
@@ -6,10 +6,18 @@ import { afterLand, afterOf } from "./after-land"
 import { cardRisk } from "./board"
 import { type Config, loadConfig } from "./config"
 import { retainExitCleanup, runExitCleanupsNow } from "./exit"
+import {
+  CHECKS,
+  clearFailures,
+  type Done,
+  type Failure,
+  failuresOf,
+  writeFailures,
+} from "./failures"
 import { recordFlakes } from "./flakes"
 import { sayKnown } from "./health"
 import { coveredBy, integrate } from "./integrate"
-import { failedRun, fileSeconds, flakes, readResults } from "./junit"
+import { failedRun, fileSeconds, readResults } from "./junit"
 import { type Job, lanes, type Route, type Runner } from "./lanes"
 import { LOCAL_IN } from "./local"
 import { GATE, type LaneResult, trustedGate, writeLanes } from "./main-gate"
@@ -34,7 +42,6 @@ export interface Adapter {
   readonly config: Config
   readonly runner: Runner
   readonly check: Check
-  readonly ready: (root: string) => Promise<void>
   readonly known: (root: string, log: string | undefined) => void
   readonly after: (root: string, landed: string) => Promise<unknown>
 }
@@ -46,16 +53,18 @@ const USAGE = [
   '       pstack land --fast <tip> [--quick --reason "<the owner\'s words>"] [--ui | --no-ui] [--shards <n>]',
 ].join("\n")
 
-function passedLane(results: string, ended: Ran): Ran {
+function unproven(results: string, ended: Ran): string | undefined {
   const read = readResults(results)
-  const why = ended.code !== 0 ? undefined : typeof read === "string" ? read : failedRun(read)
-  if (why === undefined) return ended
-  say(`${ended.label}: ${why}`)
-  return { ...ended, code: 1, stderr: `${ended.stderr}${why}\n` }
+  return ended.code !== 0 ? undefined : typeof read === "string" ? read : failedRun(read)
 }
 
-const STOP = Symbol()
-type Done = { readonly name: string; readonly lane: Ran; readonly results: string | undefined }
+type Red = readonly [Done, ...Done[]]
+
+interface Ended {
+  readonly ran: readonly Done[]
+  readonly lines: readonly LaneResult[]
+  readonly failed: Red | undefined
+}
 
 async function onVms(
   { config, runner }: Adapter,
@@ -63,10 +72,8 @@ async function onVms(
   logs: string,
   commit: string,
   jobs: readonly Job[],
-) {
-  if (jobs.length === 0) {
-    return { ran: [] as Done[], lines: [] as LaneResult[], failed: undefined as Done | undefined }
-  }
+): Promise<Ended> {
+  if (jobs.length === 0) return { ran: [], lines: [], failed: undefined }
   const times = await timesFile(root, config.gate.times)
   const sent = existsSync(times)
   const names: string[] = []
@@ -75,9 +82,7 @@ async function onVms(
       cwd: root,
     })
   })
-  const finished: Done[] = []
-  let failed: Done | undefined
-  const onVm = (job: Job): Promise<void> => {
+  const onVm = (job: Job): Promise<Done> => {
     if (job.results !== undefined) rmSync(job.results, { recursive: true, force: true })
     names.push(job.name)
     const log = join(logs, "..", "vm", `${job.name}.log`)
@@ -93,36 +98,31 @@ async function onVms(
     }).then((each) => {
       const ended = { ...each, log }
       const laned = config.lanes.some(({ name }) => name === job.lane)
-      const lane = laned && job.results !== undefined ? passedLane(job.results, ended) : ended
-      const item: Done = { name: job.lane, lane, results: job.results }
-      finished.push(item)
-      if (lane.code === 0) return
-      failed ??= item
-      throw STOP
+      const why = laned && job.results !== undefined ? unproven(job.results, ended) : undefined
+      const lane =
+        why === undefined ? ended : { ...ended, code: 1, stderr: `${ended.stderr}${why}\n` }
+      return { name: job.lane, lane, results: job.results, why }
     })
   }
-  const ran = runner.parallel
-    ? Promise.all(jobs.map(onVm))
-    : jobs.reduce((before, job) => before.then(() => onVm(job)), Promise.resolve())
-  await ran.catch((error: unknown) => {
-    if (error !== STOP) throw error
-  })
-  const done = [...finished]
-  if (failed === undefined) forget()
+  const ran: Done[] = []
+  if (runner.parallel) ran.push(...(await Promise.all(jobs.map(onVm))))
+  else for (const job of jobs) ran.push(await onVm(job))
+  const [first, ...others] = ran.filter(({ lane }) => lane.code !== 0)
+  if (first === undefined) forget()
   for (const job of jobs.filter((each) => each.lane === GATE)) {
     const files = job.results === undefined ? {} : fileSeconds(job.results)
     if (Object.keys(files).length > 0) writeTimes(times, files)
   }
   const lined = [GATE, ...config.lanes.map(({ name }) => name)]
   return {
-    ran: done.filter(({ name }) => name !== "checks"),
-    lines: lined.flatMap((lane) => {
-      const planned = jobs.filter((job) => job.lane === lane).length
-      const codes = done.flatMap(({ name, lane: ended }) => (name === lane ? [ended.code] : []))
-      if (codes.some((code) => code !== 0)) return [{ lane, passed: false }]
-      return planned > 0 && codes.length === planned ? [{ lane, passed: true }] : []
-    }),
-    failed,
+    ran,
+    lines: lined
+      .filter((lane) => ran.some(({ name }) => name === lane))
+      .map((lane) => ({
+        lane,
+        passed: ran.every(({ name, lane: ended }) => name !== lane || ended.code === 0),
+      })),
+    failed: first === undefined ? undefined : [first, ...others],
   }
 }
 
@@ -138,68 +138,72 @@ async function settled(
   await writeLanes(root, commit, lines, config.lanes)
 }
 
-const logText = (log: string | undefined): string =>
-  log !== undefined && existsSync(log) ? readFileSync(log, "utf8") : ""
-
-function failedTests(
-  done: Done,
-): readonly { readonly test: string; readonly file: string | undefined }[] {
-  const read = done.results === undefined ? undefined : readResults(done.results)
-  const flaky = typeof read === "object" ? flakes(read) : []
-  const fileOf = new Map<string, string | undefined>()
-  let file: string | undefined
-  for (const line of logText(done.lane.log)
-    .split("\n")
-    .map((each) => each.trim())) {
-    const header = /^(\S+\.test\.[cm]?[jt]sx?):$/u.exec(line)?.[1]
-    if (header !== undefined) file = header
-    const failed = /^\(fail\) (.+?)(?: \[[\d.]+m?s\])?$/u.exec(line)?.[1]
-    if (failed !== undefined && !fileOf.has(failed)) fileOf.set(failed, file)
-  }
-  return [...fileOf]
-    .filter(([test, at]) => !flaky.some((flake) => flake.name === test && flake.file === at))
-    .map(([test, at]) => ({ test, file: at }))
-}
-
-const failedFiles = (done: Done): readonly string[] => [
-  ...new Set(failedTests(done).flatMap(({ file }) => file ?? [])),
-]
-
 class LaneStopped extends Failed {}
 class MainRed extends Failed {}
+
+type Listed = { readonly done: Done; readonly failures: readonly Failure[] }
+
+function whyOf(name: string, listed: readonly Listed[]): readonly string[] {
+  const failures = listed.flatMap((each) => each.failures)
+  const tests = failures.flatMap(({ test }) => test ?? [])
+  const cards = [...new Set(failures.flatMap((each) => each.cards ?? []))]
+  const covered = failures.some((each) => each.cards !== undefined)
+    ? `, cards: ${cards.length === 0 ? "none" : cards.join(" ")}`
+    : ""
+  const named = name === CHECKS ? tests.join("; ") : `failures ${tests.length}, first: ${tests[0]}`
+  const unnamed = listed.filter((each) => each.failures.every(({ test }) => test === null))
+  return [
+    ...(tests.length === 0 ? [] : [`${name} ${named}${covered}`]),
+    ...unnamed.map(({ done: { lane } }) =>
+      `${name} exit ${lane.code}, no failing test in its log ${lane.log ?? ""}`.trimEnd(),
+    ),
+  ]
+}
 
 function stopped(
   { known }: Adapter,
   root: string,
+  logs: string,
+  commit: string,
   ref: string,
-  done: Done,
-  cards?: readonly string[],
+  [first, ...others]: Red,
+  covering?: (test: string) => readonly string[],
   red = false,
 ): never {
-  const { name, lane } = done
-  known(root, lane.log)
-  const why = (() => {
-    if (name === "checks") {
-      const named = [...logText(lane.log).matchAll(/^FAILED: (.+), exit (\d+)$/gmu)].at(-1)
-      return named === undefined ? `exit ${lane.code}` : `${named[1]}: exit ${named[2]}`
-    }
-    const failed = failedTests(done).map(({ test }) => test)
-    const named =
-      cards === undefined
-        ? ""
-        : `, cards: ${cards.length === 0 ? "none" : cards.map((card) => card.replace(/^card\//u, "")).join(" ")}`
-    return failed.length === 0
-      ? `exit ${lane.code}, no failing test in its log ${lane.log ?? ""}`.trimEnd()
-      : `failures ${failed.length}, first: ${failed[0]}${named}`
-  })()
+  const listed = [first, ...others].map((done) => ({
+    done,
+    failures: failuresOf(done).map((each) =>
+      covering === undefined
+        ? each
+        : {
+            ...each,
+            cards: (each.file === null ? [] : covering(each.file)).map((card) =>
+              card.replace(/^card\//u, ""),
+            ),
+          },
+    ),
+  }))
+  for (const { done } of listed) known(root, done.lane.log)
+  const failures = listed.flatMap((each) => each.failures)
+  for (const { lane, file, test, error } of failures) {
+    const where = `${file === null ? "" : `${file} > `}${test ?? "no failed test named"}`
+    say(`failed in ${lane}: ${where}: ${error.split("\n")[0]}`)
+  }
+  say(`every failure: ${writeFailures(logs, commit, failures)}`)
+  const whys = [...new Set(listed.map(({ done }) => done.name))].flatMap((name) =>
+    whyOf(
+      name,
+      listed.filter(({ done }) => done.name === name),
+    ),
+  )
   throw new (red ? MainRed : LaneStopped)(
-    `${ref} ${name} ${why}`,
-    lane.code,
-    tail(`${lane.stdout}${lane.stderr}`),
+    `${ref} ${whys.join("; ")}`,
+    first.lane.code,
+    tail(`${first.lane.stdout}${first.lane.stderr}`),
   )
 }
 
-async function trustedMain({ ready }: Adapter, root: string, main: string): Promise<void> {
+async function trustedMain(root: string, main: string): Promise<void> {
   const [checkout] = await worktrees(root)
   if (checkout?.branch !== "main") {
     fail(
@@ -215,7 +219,6 @@ async function trustedMain({ ready }: Adapter, root: string, main: string): Prom
       `refused: main at ${main.slice(0, 10)} is not origin/main at ${remote?.slice(0, 10) ?? "none"}`,
     )
   }
-  await ready(root)
 }
 
 async function trustedCards(root: string, ref: string, main: string, tip: string): Promise<void> {
@@ -339,7 +342,7 @@ async function land(adapter: Adapter, given: Given, options: Options): Promise<s
   const root = await repositoryRoot()
   const release = await hold(root, MERGE_LOCK)
   const main = await git(root, ["rev-parse", "--verify", "refs/heads/main^{commit}"])
-  await trustedMain(adapter, root, main)
+  await trustedMain(root, main)
   await trustedGate(root, main, options.fast, config.lanes)
   const refs = "tip" in given ? [given.tip] : given.batch.map((card) => `card/${card}`)
   for (const each of refs) {
@@ -355,6 +358,7 @@ async function land(adapter: Adapter, given: Given, options: Options): Promise<s
   const ref = integration?.branch ?? refs[0] ?? ""
   const tip = integration?.tip ?? givenTip ?? ""
   const logs = join(await leadDir(root), "logs", "land")
+  clearFailures(logs)
   say(`${ref} at ${tip}`)
   const changed = (await git(root, ["diff", "--name-only", "--no-renames", "-z", main, tip]))
     .split("\0")
@@ -364,23 +368,19 @@ async function land(adapter: Adapter, given: Given, options: Options): Promise<s
   }
   await adapter.check(root, tip, ref)
   const plan = await lanes(config, adapter.runner, root, logs, main, tip, changed, options)
+  const checked = await onVms(adapter, root, logs, tip, plan.checks)
+  if (checked.failed !== undefined) stopped(adapter, root, logs, tip, ref, checked.failed)
   const before = await onVms(adapter, root, logs, tip, plan.before)
   await settled(adapter, root, tip, before.ran, [
     ...(options.fast ? [] : plan.stoodIn),
     ...before.lines,
   ])
   if (before.failed !== undefined) {
-    const cards =
-      "batch" in given && integration !== undefined && before.failed.name !== "checks"
-        ? await coveredBy(
-            root,
-            main,
-            integration.merged,
-            failedFiles(before.failed),
-            config.gate.covers,
-          )
+    const covering =
+      "batch" in given && integration !== undefined
+        ? await coveredBy(root, main, integration.merged, config.gate.covers)
         : undefined
-    stopped(adapter, root, ref, before.failed, cards)
+    stopped(adapter, root, logs, tip, ref, before.failed, covering)
   }
   const later = [...new Set(plan.after.map(({ lane }) => lane))]
   const releaseGate = later.length === 0 ? () => {} : await hold(root, GATE_LOCK)
@@ -399,7 +399,9 @@ async function land(adapter: Adapter, given: Given, options: Options): Promise<s
   await settled(adapter, root, landed, gated.ran, gated.lines)
   if (gated.failed === undefined) releaseGate()
   await following(adapter, root, landed)
-  if (gated.failed !== undefined) stopped(adapter, root, landed, gated.failed, undefined, true)
+  if (gated.failed !== undefined) {
+    stopped(adapter, root, logs, landed, landed, gated.failed, undefined, true)
+  }
   return done
 }
 
@@ -486,7 +488,6 @@ export const landing = (config: Config): Adapter => ({
     parallel: config.runners.boat !== undefined,
   },
   check: checkOf(config),
-  ready: async () => {},
   known: (root, log) => sayKnown(root, config.knownFailures, log),
   after: (root, landed) => afterLand(root, landed, afterOf(config)),
 })

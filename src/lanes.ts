@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs"
 import { basename, join } from "node:path"
 
 import type { Config } from "./config"
+import { CHECKS } from "./failures"
 import { GATE, type LaneResult, passedLanes, standIn } from "./main-gate"
 import { leadDir } from "./repo"
 import { git, run, say, step, stop } from "./step"
@@ -10,12 +11,13 @@ import { readTimes, slowestPart, timesFile } from "./times"
 const FAST_BUDGET_SECONDS = 300
 const AFFECTED_MAP = "affected-map.json"
 
-const CHECK = `check() {
+const CHECK = `red=0
+check() {
   echo "== $*"
   "$@" && return
   code=$?
-  echo "FAILED: $*, exit $code" >&2
-  exit "$code"
+  echo "FAILED: $*, exit $code"
+  if [ "$red" = 0 ]; then red=$code; fi
 }`
 
 export interface Runner {
@@ -43,6 +45,7 @@ export interface Route {
 }
 
 interface Lanes {
+  readonly checks: readonly Job[]
   readonly before: readonly Job[]
   readonly after: readonly Job[]
   readonly stoodIn: readonly LaneResult[]
@@ -91,7 +94,7 @@ function checksCommand(config: Config, changed: readonly string[]): readonly str
     return at === 0 ? lines : `if [ "$${at}" = 1 ]; then\n${lines}\nfi`
   })
   const flags = gated.map(({ paths }) => (changed.some((path) => paths?.test(path)) ? "1" : "0"))
-  return ["bash", "-c", [CHECK, ...body].join("\n"), "checks", ...flags]
+  return ["bash", "-c", [CHECK, ...body, 'exit "$red"'].join("\n"), CHECKS, ...flags]
 }
 
 export async function lanes(
@@ -139,7 +142,7 @@ export async function lanes(
       join(await leadDir(root), AFFECTED_MAP),
       `${JSON.stringify({ main, tip, tests }, null, 2)}\n`,
     )
-    say(`the gate runs ${tests.length} affected e2e files first`)
+    say(`${tests.length} affected e2e files`)
   }
   const held = stoodIn.flatMap((lane) => {
     const line = passed.get(lane)
@@ -176,17 +179,17 @@ export async function lanes(
     GATE,
     GATE,
     gates ? shards : 0,
-    (shard, times) => config.gate.command({ main, tip, first: tests, shard, times }),
+    (shard, times) => config.gate.command({ main, tip, affected: tests, shard, times }),
     results,
   )
   const checks = gates || checkedOnly
-  const checked = jobs("checks", "checks", checks ? 1 : 0, () => checksCommand(config, changed))
+  const checked = jobs(CHECKS, CHECKS, checks ? 1 : 0, () => checksCommand(config, changed))
   const laned = triggered.flatMap(({ name, command }) =>
     jobs(name, name, 1, () => command, results),
   )
   const passedLines = stoodIn.map((lane) => ({ lane, passed: true }))
   if (!route.fast) {
-    return { before: [...checked, ...gated, ...laned], after: [], stoodIn: passedLines }
+    return { checks: checked, before: [...gated, ...laned], after: [], stoodIn: passedLines }
   }
   const times = readTimes(await timesFile(root, config.gate.times))
   const count = route.shards ?? fastShards(tests, times, config.gate.shards)
@@ -194,9 +197,9 @@ export async function lanes(
   const alone = stoodIn.includes(GATE) ? "the gate passed at this tree" : "the gate does not run"
   say(
     gates
-      ? `the review and ${tests.length} affected e2e files in ${count} jobs${flowing}, at once`
+      ? `the checks, then the review and ${tests.length} affected e2e files in ${count} jobs${flowing}, at once`
       : checks || triggered.length > 0
-        ? `the review${checks ? " and the checks" : ""}${flowing}, at once`
+        ? `${checks ? "the checks, then " : ""}the review${flowing}`
         : `the review alone: ${alone}`,
   )
   const review = jobs(
@@ -209,14 +212,15 @@ export async function lanes(
     ],
     () => ({
       name: `review-${ten}`,
-      options: ["--hub", "--file", runner.review],
+      options: ["--sign-in", "claude", "--file", runner.review],
     }),
   )
   const affectedJobs = jobs("affected", "affected tests", gates ? count : 0, (shard) =>
     config.affected.run({ main, shard }),
   )
   return {
-    before: [...checked, ...laned, ...review, ...affectedJobs],
+    checks: checked,
+    before: [...laned, ...review, ...affectedJobs],
     after: gated,
     stoodIn: passedLines,
   }

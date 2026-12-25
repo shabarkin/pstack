@@ -17,6 +17,7 @@ import {
   alive,
   apartLimit,
   apartVms,
+  DEFAULT_TTL_SECONDS,
   isApart,
   isCounted,
   type JobLine,
@@ -37,6 +38,7 @@ import {
   spentToday,
   stop,
   stopped,
+  TOOLS,
 } from "./jobs"
 import { freeVms, heldOn, poolOf } from "./pool"
 import { leadDir } from "./repo"
@@ -50,13 +52,16 @@ import {
   type Listed,
   listed,
   live,
+  quote,
   remove,
   sh,
   start,
+  VM_PATH,
   vmNamed,
 } from "./vm"
 
 const HOUR_MS = 60 * 60_000
+const OWN_SETUP = join(import.meta.dir, "boat-setup.sh")
 const VARIABLE = /^[A-Za-z_]\w*=/u
 
 function age(at: string, now: Date): string {
@@ -252,6 +257,15 @@ export async function cost(root: string, json: boolean, onBoat: boolean): Promis
 }
 
 async function variables(root: string, config: Boat, out: string, main: string) {
+  if (config.setup === undefined) {
+    const name = await git(root, ["config", "user.name"])
+    const email = await git(root, ["config", "user.email"])
+    return [
+      `GIT_NAME=${quote(name)}`,
+      `GIT_EMAIL=${quote(email)}`,
+      `PSTACK_CHECKOUT=${quote(config.checkout)}`,
+    ]
+  }
   const printed = await step("the setup's variables", config.setup.prepare({ out, main }), {
     cwd: root,
     quiet: true,
@@ -269,18 +283,32 @@ export async function snapshot(root: string, config: Boat): Promise<void> {
     const out = join(dir, "out")
     mkdirSync(out)
     const given = await variables(root, config, out, main)
+    const script = config.setup === undefined ? OWN_SETUP : resolve(root, config.setup.script)
     const name = `${config.snapshot}-build`
+    const label = `pstack-snapshot=${config.snapshot}`
     const leftover = await vmNamed(name)
-    if (leftover !== undefined) await boat(["delete", leftover, "--yes"])
+    if (leftover !== undefined) {
+      if (!(await listed(["--label", label])).some((each) => each.id === leftover)) {
+        fail(`${name}, VM ${leftover}, is not pstack's: boat lists no label ${label} on it`)
+      }
+      await boat(["delete", leftover, "--yes"])
+    }
     await refuseOverBudget(await leadDir(root))
-    const vm = await create(config, name, "large")
+    const vm = await create(
+      config,
+      name,
+      config.snapshotType,
+      undefined,
+      DEFAULT_TTL_SECONDS,
+      label,
+    )
     say(`${name}: VM ${vm}, main at ${main.slice(0, 10)}; ${given.join(" ")}`)
     try {
       const file = join(dir, "repo.bundle")
       await git(root, ["bundle", "create", "-q", file, "main"])
       const files: readonly (readonly [string, string])[] = [
         ["repo.bundle", file],
-        ["setup.sh", resolve(root, config.setup.script)],
+        ["setup.sh", script],
         ...readdirSync(out).map((each) => [each, join(out, each)] as const),
       ]
       for (const [to, from] of files) {
@@ -291,9 +319,15 @@ export async function snapshot(root: string, config: Boat): Promise<void> {
         `#!/bin/bash\nexport ${given.join(" ")}\nexec bash "$HOME/job/setup.sh"\n`,
       )
       const { code } = await attach(vm, pid, logOf(await leadDir(root), name))
-      if (code !== 0) fail(`${config.setup.script} ended with exit ${code ?? "unknown"} on ${vm}`)
+      if (code !== 0) fail(`${script} ended with exit ${code ?? "unknown"} on ${vm}`)
+      const found = await sh(
+        vm,
+        `export PATH=${VM_PATH}; for tool in "$@"; do if command -v "$tool" > /dev/null; then echo "$tool"; fi; done`,
+        TOOLS,
+      )
+      const holds = TOOLS.filter((tool) => found.split("\n").includes(tool))
       await boat(["snapshot", vm, config.snapshot])
-      const made = { snapshot: config.snapshot, at: new Date().toISOString(), main }
+      const made = { snapshot: config.snapshot, at: new Date().toISOString(), main, holds }
       writeFileSync(join(await leadDir(root), "snapshot.json"), `${JSON.stringify(made)}\n`)
       say(`${config.snapshot} saved from ${vm}, main at ${main.slice(0, 10)}`)
     } finally {

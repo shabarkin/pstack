@@ -4,12 +4,14 @@ import { join } from "node:path"
 
 import { type Boat, boatOf, type Config, VM_NAME } from "./config"
 import { CARD_RESULTS, sayKnown } from "./health"
+import { PSTACK } from "./init"
 import { logOf, NO_KINDS } from "./jobs"
 import { onThisMachine } from "./local"
 import { ancestor, branchTip, leadDir, sibling, worktrees } from "./repo"
 import { notePass } from "./review-note"
-import { fail, git, run, say } from "./step"
-import { job, joinHub, quote, refuse, sh, ttlOption, usage } from "./vm"
+import { HOSTS } from "./sign-in"
+import { fail, git, run, say, step } from "./step"
+import { type Credential, job, quote, refuse, sh, ttlOption, usage } from "./vm"
 
 const REVIEWER = "claude/opus"
 const BUILDER = /^(claude|codex|agy)\/[A-Za-z0-9][A-Za-z0-9._-]*$/u
@@ -61,6 +63,27 @@ if [ "$count" -gt 0 ]; then git bundle create -q - "$1" "^$from" | base64 | tr -
   }
 }
 
+async function pstackIn(vm: string): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "vm-pstack-"))
+  try {
+    const file = join(dir, "pstack.tar")
+    await step("pstack's skills", ["tar", "-cf", file, "-C", PSTACK, "skills", "LEDGER.md"], {
+      cwd: dir,
+      quiet: true,
+      // why: macOS's tar adds a ._ file for each file with extended attributes unless this is set
+      env: { ...process.env, COPYFILE_DISABLE: "1" },
+    })
+    await sh(
+      vm,
+      'mkdir -p "$HOME/job/pstack" && tar -xf - -C "$HOME/job/pstack"',
+      [],
+      readFileSync(file),
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
 async function claim(
   root: string,
   branch: string,
@@ -85,7 +108,13 @@ const turnsEnv = (config: Config): Readonly<Record<string, string>> => ({
   PSTACK_RULES: config.card.rules,
 })
 
-function onBoat(root: string, config: Config, card: Card, ttl: number | undefined) {
+function onBoat(
+  root: string,
+  config: Config,
+  card: Card,
+  ttl: number | undefined,
+  credentials: readonly Credential[],
+) {
   const boat = boatOf(config)
   const { id, base, main, effort, builder, claimed } = card
   const branch = `card/${id}`
@@ -107,6 +136,8 @@ function onBoat(root: string, config: Config, card: Card, ttl: number | undefine
       card: id,
       builder,
       head,
+      credentials,
+      hosts: HOSTS.filter((host) => host === "claude" || host === builder.split("/")[0]),
       ...(ttl === undefined ? {} : { ttl }),
       claim: () => claim(root, branch, base, claimed),
       prepare: async (vm) => {
@@ -116,7 +147,7 @@ function onBoat(root: string, config: Config, card: Card, ttl: number | undefine
           [tip],
           readFileSync(TURNS),
         )
-        await joinHub(boat, vm, `card-${id}`)
+        await pstackIn(vm)
       },
       after: (vm) => codeOut(root, boat, vm, branch),
     },
@@ -148,7 +179,12 @@ function here(root: string, config: Config, card: Card): Promise<number> {
   })
 }
 
-export async function card(root: string, config: Config, args: readonly string[]): Promise<number> {
+export async function card(
+  root: string,
+  config: Config,
+  args: readonly string[],
+  credentials: readonly Credential[] = [],
+): Promise<number> {
   const [id, ...rest] = args
   const option = (flag: string): string | undefined => {
     const at = rest.indexOf(flag)
@@ -171,7 +207,7 @@ export async function card(root: string, config: Config, args: readonly string[]
   const code =
     config.card.runner === "local"
       ? await here(root, config, turns)
-      : await onBoat(root, config, turns, ttl)
+      : await onBoat(root, config, turns, ttl, credentials)
   if (code === 0) await notePass(root, branch, REVIEWER)
   if (!CARD_RESULTS.has(code)) {
     sayKnown(root, config.knownFailures, logOf(await leadDir(root), `card-${id}`))
